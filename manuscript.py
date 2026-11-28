@@ -1598,6 +1598,31 @@ def _note_ref(ref, notes, report):
 _SAVE_IMAGES = contextvars.ContextVar('save_images', default=True)
 
 
+def _same_bytes(path, blob):
+    try:
+        if os.path.getsize(path) != len(blob):
+            return False
+        with open(path, 'rb') as f:
+            return f.read() == blob
+    except OSError:
+        return False
+
+
+def _figure_name(base, ext, blob):
+    """The Figures name for an embedded picture: `<base><ext>`, unless a
+    different picture is already there under it (uploaded or renamed into
+    Figures) - that one was used for the Word file's, unchecked, and the book
+    printed it (bug hunt 34.8) - then `<base>-2<ext>`, `-3`... The first name
+    that is free or holds these very bytes; reading and saving agree on it."""
+    n = 1
+    while True:
+        fn = f'{base}{ext}' if n == 1 else f'{base}-{n}{ext}'
+        dest = os.path.join(FIGURE_DIR, fn)
+        if not os.path.exists(dest) or _same_bytes(dest, blob):
+            return fn
+        n += 1
+
+
 def _para_images(p, stem, report):
     """Save every image embedded in a paragraph; yield (filename, alt) pairs.
 
@@ -1638,7 +1663,7 @@ def _para_images(p, stem, report):
         if ext not in ('.png', '.jpg', '.jpeg', '.gif'):
             report['images_failed'] += 1
             continue
-        fn = f'{stem}-{hashlib.sha1(blob).hexdigest()[:8]}{ext}'
+        fn = _figure_name(f'{stem}-{hashlib.sha1(blob).hexdigest()[:8]}', ext, blob)
         dest = os.path.join(FIGURE_DIR, fn)
         if not _SAVE_IMAGES.get():
             found.append((fn, descrs[i] if i < len(descrs) else ''))
