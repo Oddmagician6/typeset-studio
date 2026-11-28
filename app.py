@@ -1515,6 +1515,17 @@ def _preflight(build_result, preset, page_count, paper=None, binding=None, retai
                        'were set inside the margins, because this book has no bleed. '
                        'To print them to the edge of the paper, tick "Pages print to the '
                        'edge (bleed)" on the book\'s page')})
+    soft = build_result.get('figures_soft') or []
+    if soft:
+        shown = ', '.join(f'{src} ({px[0]}×{px[1]} px, {dpi} dpi)'
+                          for src, dpi, px in soft[:3])
+        more = len(soft) - 3
+        checks.append({
+            'label': 'Figure resolution', 'ok': False,
+            'detail': (f'{len(soft)} picture(s) print well under the 300 dpi print wants, '
+                       f'so they will print soft: {shown}'
+                       + (f' (+{more} more)' if more > 0 else '') +
+                       ' — use a larger file, or place it smaller')})
     # designed pages (#74 Phase 6b)
     for name, what, names in build_result.get('pages_incomplete') or []:
         what = what.replace('off the cover', 'off the page')
@@ -1669,6 +1680,13 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
             checks += fixed_epub.notes(ms, meta, preset)
         except Exception:
             logging.exception('page-by-page ebook notes failed')
+    if ms is not None and meta is not None:
+        # a placed design whose picture or font has gone renders without it,
+        # yet as a whole picture - the file alone reads as complete (35.10)
+        for name, what, names in engine.pages_incomplete(ms, meta):
+            checks.append({'label': 'Designed pages', 'ok': False,
+                           'detail': f'“{name}”: {what.replace("off the cover", "off the page")}: '
+                                     f'{", ".join(names[:5])}'})
     if meta is not None and meta.get('cover_mode') == 'designed'             and not meta.get('cover_template_data'):
         # the EPUB's own checks only see a cover it declares: one left off
         # because its template was deleted read as all clear
@@ -3860,10 +3878,7 @@ def cover_asset_upload():
     with os.fdopen(fd, 'wb') as out:
         f.save(out)
     try:                                             # reject anything Pillow can't read
-        from PIL import Image
-        with Image.open(dest) as im:
-            fmt = im.format
-            im.verify()
+        fmt = engine.decode_image(dest)              # all of it, not just the header (35.8)
         if fmt != _EXT_FORMAT.get(ext):              # a BMP named .png (bug hunt 32.10)
             raise ValueError(fmt)
     except Exception:
@@ -4840,7 +4855,8 @@ def page_plan_thumb(pid, name):
     if d is None:
         abort(404)
     trim = _page_trim(proj)
-    key = hashlib.sha1(json.dumps([d.get('elements'), wrap_design.is_spread(d), trim],
+    key = hashlib.sha1(json.dumps([d.get('elements'), wrap_design.is_spread(d), trim,
+                                   wrap_design.asset_stamp(d)],
                                   sort_keys=True, default=str).encode('utf-8')).hexdigest()[:12]
     folder = os.path.join(OUT_DIR, PLAN_THUMBS)
     os.makedirs(folder, exist_ok=True)
@@ -5207,7 +5223,9 @@ def _in_library(name, names):
 
 
 def _named(path_or_name, fn):
-    return os.path.basename(str(path_or_name or '')).lower() == fn.lower()
+    # trimmed as the renderer trims it: `src=" map.png "` prints map.png
+    # and must count as using it (bug hunt 35.2)
+    return os.path.basename(str(path_or_name or '').strip()).lower() == fn.lower()
 
 
 def _with_damaged(items, kind):
@@ -5378,10 +5396,7 @@ def list_figures():
 def _figure_problem(path):
     """Why a file can't be a figure, or None. It must actually be an image."""
     try:
-        from PIL import Image
-        with Image.open(path) as im:
-            fmt = im.format
-            im.verify()
+        fmt = engine.decode_image(path)      # not verify(): a cut-short JPEG passed it (35.8)
     except Exception as exc:
         if type(exc).__name__ == 'DecompressionBombError':
             return 'too many pixels to print - save it smaller, at 300 dpi for its printed size'

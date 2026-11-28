@@ -981,6 +981,27 @@ def missing(design):
     return out
 
 
+def asset_stamp(design):
+    """The state of the files a design draws (its pictures and fonts): what a
+    cached render of it must also be keyed on, or it kept showing a picture
+    after the file had gone (bug hunt 35.14)."""
+    out = []
+    for el in design.get('elements', []) or []:
+        if not isinstance(el, dict):
+            continue
+        for key, find in (('src', art_file), ('font', font_file)):
+            name = el.get(key)
+            if not name:
+                continue
+            path = find(name)
+            try:
+                st = os.stat(path) if path else None
+            except OSError:
+                st = None
+            out.append([str(name), path, st and st.st_mtime_ns, st and st.st_size])
+    return out
+
+
 def glyphs_missing(design):
     """Characters of the design's text boxes that their own fonts don't have:
     they print blank, so the package checks say so (a missing font file is

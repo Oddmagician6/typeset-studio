@@ -6,6 +6,7 @@ Reuses the same parsed manuscript structure as engine.py.
 
 import bisect
 import html
+import io
 import os
 import re
 import threading
@@ -618,7 +619,7 @@ section.statblock .sb-entry-name { font-weight: bold; font-style: italic; }
 figure.figure { margin: 1.4em 0; padding: 0; text-align: center; page-break-inside: avoid; }
 figure.figure img { max-width: 100%; height: auto; }
 figure.figure-full { page-break-before: always; page-break-after: always; margin: 0; }
-figure.figure-full img { max-height: 92vh; }
+figure.figure-full img { max-height: 92vh; width: auto; }
 figure.designed-page img { max-height: 100vh; width: auto; max-width: 100%; }
 figure.figure figcaption { font-size: 0.85em; font-style: italic; color: #555; text-indent: 0; margin-top: 0.5em; }
 p.figure-missing { text-indent: 0; color: #777; font-size: 0.85em; }
@@ -905,6 +906,10 @@ def _figure_html(caption_paras, attrs, figures):
     # a page of its own, inside the margins or to the edge (a reader has no bleed)
     cls = 'figure figure-full' if str(attrs.get('full', '')).strip().lower() \
         in ('1', 'yes', 'true', 'page', 'bleed') else 'figure'
+    if style and cls == 'figure figure-full':
+        # a page of its own: its width is a limit, not a size. A fixed width
+        # with the 92vh height cap squashed a tall portrait (bug hunt 35.12)
+        style = style.replace('"width:', '"max-width:')
     out = [f'  <figure class="{cls}">']
     if href:
         out.append(f'    <img src="{href}" alt="{alt}"{style}/>')
@@ -1575,7 +1580,7 @@ def check(path):
 
         # a picture's bytes must be what its media type says: a BMP renamed
         # .png went in as image/png, which a reader may refuse to show
-        wrong = []
+        wrong, damaged = [], []
         for i in items.values():
             if not i['type'].startswith('image/') or full(i['href']) not in infos:
                 continue
@@ -1588,9 +1593,22 @@ def check(path):
                     'image/svg+xml' if b'<' in head[:16] else '')
             if kind != i['type']:
                 wrong.append(f'{i["href"]} ({kind or "not a picture a reader shows"})')
+            elif kind in ('image/png', 'image/jpeg', 'image/gif'):
+                # its header reads, but does all of it? A JPEG cut off part
+                # way went in as a picture no reader can finish (35.8)
+                try:
+                    import engine
+                    with zf.open(full(i['href'])) as fh:
+                        engine.decode_image(io.BytesIO(fh.read()))
+                except Exception as exc:
+                    if type(exc).__name__ != 'DecompressionBombError':
+                        damaged.append(i['href'])
         if wrong:
             add('Picture formats', False, 'Not the format the book declares: '
                 + ', '.join(wrong[:3]) + ' - save it as PNG or JPEG and upload it again')
+        if damaged:
+            add('Damaged pictures', False, 'Cut short or damaged, so a reader can’t show all of it: '
+                + ', '.join(damaged[:3]) + ' - save it again and upload it again')
 
         if imgs:
             add('Image alt text', not no_alt,

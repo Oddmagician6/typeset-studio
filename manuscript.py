@@ -1776,7 +1776,7 @@ def _table_md(tbl, report, notes=None, stem=''):
     after = []
     for fn, alt in figs:
         report['figures'] += 1
-        alt_attr = f' alt="{alt}"' if alt and '"' not in alt else ''
+        alt_attr = f' alt={_attr_quoted(alt)}' if alt else ''   # 35.13
         after.extend(['', f'~~~ figure src="{fn}"{alt_attr}', '', '~~~', ''])
     if not rows:
         return after
@@ -2007,7 +2007,7 @@ def _import_docx(path, report, stem):
             flush_all()
             for fn, alt in images:
                 rep['figures'] += 1
-                alt_attr = f' alt="{alt}"' if alt and '"' not in alt else ''
+                alt_attr = f' alt={_attr_quoted(alt)}' if alt else ''   # 35.13
                 out.extend(['', f'~~~ figure src="{fn}"{alt_attr}', ''])
                 fig_caption_at = len(out) - 1     # the blank line is the caption slot
                 out.extend(['~~~', ''])

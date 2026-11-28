@@ -301,6 +301,18 @@ def cover_fonts_missing(tpl):
 _READABLE = {}
 
 
+def decode_image(src):
+    """Decode an image file (a path or a file object) all the way through,
+    raising if it can't be, and return its format: Pillow's verify() reads
+    only the header, so a JPEG cut off part way passed it. A JPEG is decoded
+    at an eighth of its size, which still reads every byte of it."""
+    with PILImage.open(src) as im:
+        if im.format == 'JPEG':
+            im.draft(im.mode, (max(1, im.size[0] // 8), max(1, im.size[1] // 8)))
+        im.load()
+        return im.format
+
+
 def picture_unreadable(path):
     """True for a file that is there but isn't a picture anything can draw (cut
     short, damaged, or not an image at all). Such a file was left off a cover, or
@@ -314,14 +326,13 @@ def picture_unreadable(path):
         try:
             from reportlab.lib.utils import ImageReader
             iw, ih = ImageReader(path).getSize()
-            with open(path, 'rb') as f:
-                jpeg = f.read(3) == b'\xff\xd8\xff'
-            # a JPEG goes into the PDF as it is, never decoded, so it draws
-            # whenever its header reads; anything else is decoded to be drawn
-            if _HAVE_PIL and not jpeg:
+            # decoded all the way through, a JPEG too: one cut short went
+            # into the PDF whole yet was decoded when turned upright or
+            # scaled down - a missing-image box - and the ebook shipped the
+            # broken bytes (bug hunt 35.8)
+            if _HAVE_PIL:
                 try:
-                    with PILImage.open(path) as im:
-                        im.load()
+                    decode_image(path)
                 except PILImage.DecompressionBombError:
                     pass             # merely very large: that is not damage
             _READABLE[key] = iw > 0 and ih > 0
@@ -571,8 +582,26 @@ def _upright(path):
     if _HAVE_PIL:
         try:
             with PILImage.open(path) as im:
-                if _exif_orientation(im) != 1:
-                    return ImageOps.exif_transpose(im)
+                deep = im.mode in ('I', 'F') or im.mode.startswith('I;')
+                if _exif_orientation(im) == 1 and not deep:
+                    return path
+                out = ImageOps.exif_transpose(im)
+                if deep:
+                    # a 16-bit grey scan: ReportLab's RGB conversion clips
+                    # every sample past 255, printing the midtones white
+                    # (bug hunt 35.1). Scale it down to 8 bits first.
+                    hi = out.getextrema()[1]
+                    if out.mode != 'F':
+                        out = out.convert('I')
+                    if hi > 255:
+                        out = out.point(lambda v: v * (255.0 / 65535))
+                    out = out.convert('L')
+                if out.mode == 'P' and 'transparency' in out.info:
+                    # the turned copy is no longer a PNG to ReportLab, which then
+                    # misread the alpha table as a palette and printed the
+                    # missing-image box (bug hunt 35.6)
+                    out = out.convert('RGBA')
+                return out
         except Exception:
             pass
     return path
@@ -4451,6 +4480,41 @@ def _figure_size(path, box_w, max_h):
     return w, h
 
 
+# Below this many pixels per inch as printed, an interior picture is flagged:
+# it prints visibly soft. (Print wants 300; the cover checks flag "well under"
+# at two thirds of that.)
+FIGURE_SOFT_DPI = 200
+
+
+def _print_px(path):
+    """An image's pixel size the way up it prints, or None (header only)."""
+    try:
+        with PILImage.open(path) as im:
+            iw, ih = im.size
+            if _exif_orientation(im) in _EXIF_TURNED:
+                iw, ih = ih, iw
+            return iw, ih
+    except Exception:
+        return None
+
+
+def _note_figure_dpi(canv, path, label, w, h):
+    """Record the resolution a picture prints at (w x h pt on the page) on the
+    doc being built, the lowest for each picture: interior figures had no
+    resolution check, so a 300 px plate across a whole page passed Send to
+    print (bug hunt 35.11)."""
+    doc = getattr(canv, '_doctemplate', None)
+    res = getattr(doc, '_figure_dpi', None)
+    if res is None or not path or w <= 0 or h <= 0:
+        return
+    px = _print_px(path)
+    if not px:
+        return
+    dpi = int(round(min(px[0] / (w / 72.0), px[1] / (h / 72.0))))
+    if label not in res or dpi < res[label][0]:
+        res[label] = (dpi, px)
+
+
 class FigureImage(Flowable):
     """An illustration scaled into a box, aspect preserved, aligned in the column.
 
@@ -4481,6 +4545,7 @@ class FigureImage(Flowable):
                 from reportlab.lib.utils import ImageReader
                 c.drawImage(ImageReader(_sized(self.path, self._w, self._h)), x, 0,
                             width=self._w, height=self._h, mask='auto')
+                _note_figure_dpi(c, self.path, self.label, self._w, self._h)
                 return
             except Exception:
                 pass                              # fall through to the placeholder
@@ -4558,6 +4623,7 @@ class BleedPlate(Flowable):
                 ir = ImageReader(_sized(self.path, w, h))
                 c.drawImage(ir, bx + (bw - w) / 2, by + (bh - h) / 2,
                             width=w, height=h, mask='auto')
+                _note_figure_dpi(c, self.path, self.label, w, h)
                 drawn = True
             except Exception:
                 pass
@@ -7283,6 +7349,24 @@ def ensure_parchment():
     return path
 
 
+_UPRIGHT_CACHE = {}
+
+
+def _upright_cached(path):
+    """`_upright(path)`, kept for the file as it is now: a page background is
+    painted on every page, and a turned photo was decoded afresh for each."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return path
+    key = (path, st.st_mtime_ns, st.st_size)
+    if key not in _UPRIGHT_CACHE:
+        if len(_UPRIGHT_CACHE) >= 4:
+            _UPRIGHT_CACHE.clear()
+        _UPRIGHT_CACHE[key] = _upright(path)
+    return _UPRIGHT_CACHE[key]
+
+
 def paint_background(canv, bg, x, y, pw, ph):
     """A style's page background (`page_background`) over the rectangle
     (x, y, pw, ph): its colour, then its picture at its opacity, scaled to
@@ -7301,12 +7385,16 @@ def paint_background(canv, bg, x, y, pw, ph):
     if bg['path']:
         try:
             from reportlab.lib.utils import ImageReader
-            iw, ih = ImageReader(bg['path']).getSize()
+            # upright, and its transparency kept: a phone photo printed
+            # on its side and a PNG's clear pixels painted over the page
+            # colour (bug hunt 35.5)
+            ir = ImageReader(_upright_cached(bg['path']))
+            iw, ih = ir.getSize()
             s = max(pw / iw, ph / ih)
             w, h = iw * s, ih * s
             canv.setFillAlpha(bg['opacity'])
-            canv.drawImage(bg['path'], x + (pw - w) / 2, y + (ph - h) / 2,
-                           width=w, height=h, mask=None)
+            canv.drawImage(ir, x + (pw - w) / 2, y + (ph - h) / 2,
+                           width=w, height=h, mask='auto')
         except Exception:
             pass        # an unreadable picture: the page colour alone
     canv.restoreState()
@@ -7782,6 +7870,8 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
             doc._screen = preset['_screen']
         if screen or bleed_on:
             doc._background = page_background(preset)
+        if not screen:
+            doc._figure_dpi = {}            # filled as the figures are drawn (35.11)
         return doc
 
     # page references (#74 Phase 5b): what the last pass found, for the next
@@ -7989,6 +8079,10 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         # figures asking for the paper's edge in a print book without bleed,
         # set inside the margins instead
         'bleed_wanted':   [] if (bleed_on or screen) else bleed_figures(manuscript),
+        # interior pictures printing soft: [(src, dpi, (w, h) px)], lowest first
+        'figures_soft':   sorted(((k, v[0], v[1]) for k, v in
+                                  (getattr(final_doc, '_figure_dpi', None) or {}).items()
+                                  if v[0] < FIGURE_SOFT_DPI), key=lambda r: r[1]),
         # designed pages (#74 Phase 6b): ones placed that the book has no
         # design for, and, in a print book without bleed, the ones placed
         # (each printed to the trim, so a cut that wanders shows white)
