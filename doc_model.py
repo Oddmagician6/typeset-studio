@@ -66,10 +66,10 @@ import manuscript
 # substitution order. Emphasis does not nest arbitrarily in this convention, so a
 # flat run list is faithful; the one combination that exists, ***bold italic***,
 # is carried on a single run with both flags set.
-_BOLDITAL_RE = re.compile(r'\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*|___(?!\s)(.+?)(?<!\s)___')
+_BOLDITAL_RE = re.compile(manuscript.BOLDITAL_EITHER)
 _BOLD_RE = re.compile(r'\*\*(.+?)\*\*')
 _ITALIC_STAR = re.compile(r'(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)')
-_ITALIC_UNDER = re.compile(r'_(?!\s)(.+?)(?<!\s)_')
+_ITALIC_UNDER = re.compile(manuscript.ITALIC_UNDER)   # word-edge only (36.5)
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +89,7 @@ _PARK_BRACE = chr(0xE005)
 _PARK_INDEX = chr(0xE006)      # stands in for one `{index: term}` likewise
 _PARK_ANCHOR = chr(0xE007)     # ... one `{#name}`
 _PARK_PAGE = chr(0xE008)       # ... one `{page: name}`
+_PARK_RBRK = chr(0xE009)       # a literal `]`, escaped in a link's words (36.4)
 _MARK_SPLIT = re.compile('([' + _PARK_NOTE + _PARK_INDEX + _PARK_ANCHOR + _PARK_PAGE + '])')
 
 
@@ -105,6 +106,7 @@ def _park_escapes(text):
     text = text.replace(_BSL + '_', _PARK_UNDER)     # \_  -> literal _
     text = text.replace(_BSL + '[', _PARK_BRK)       # \[  -> literal [
     text = text.replace(_BSL + '{', _PARK_BRACE)     # \{  -> literal {
+    text = text.replace(_BSL + ']', _PARK_RBRK)      # \]  -> literal ]
     return text
 
 
@@ -113,6 +115,7 @@ def _restore_escapes(text):
                 .replace(_PARK_UNDER, '_')
                 .replace(_PARK_BRK, '[')
                 .replace(_PARK_BRACE, '{')
+                .replace(_PARK_RBRK, ']')
                 .replace(_PARK_BSL, _BSL))
 
 
@@ -378,6 +381,13 @@ def _emph_md(group, force_escape=False, marks=None):
     return mark + "".join(parts) + mark
 
 
+def _label_md(md):
+    """A link's words with each `]` escaped: bare, it ended the label early and
+    the whole link printed as text (`[Map [draft]](url)`, bug hunt 36.4). Only
+    words can hold one here - a note, index term or anchor in a label has none."""
+    return md.replace(']', _BSL + ']')
+
+
 def _emit_runs(runs, force_escape=False, marks=None):
     parts = []
     i = 0
@@ -395,7 +405,7 @@ def _emit_runs(runs, force_escape=False, marks=None):
                 m += 1
             inner.append(_emph_md(runs[k:m], force_escape, marks))
             k = m
-        parts.append(f"[{''.join(inner)}]({link})" if link else "".join(inner))
+        parts.append(f"[{_label_md(''.join(inner))}]({link})" if link else "".join(inner))
         i = j
     return "".join(parts)
 
@@ -432,10 +442,24 @@ def _runs_to_md(runs):
 def _emit_nested(runs, force_escape):
     """A stretch of runs sharing italics (or bold) with others inside it that
     add the other emphasis, written as the outer mark round the inner spans.
-    None when a link is among them: its brackets would cross the marks.
-    Mirrors doc_model.js emitNested."""
-    if any(r.get("link") for r in runs):
-        return None
+    A link is nested on its own inside its brackets, so the marks never cross
+    them (`[*a **b** c*](url)`, bug hunt 36.1). Mirrors doc_model.js emitNested."""
+    out, i = [], 0
+    while i < len(runs):
+        link = runs[i].get("link", "")
+        j = i
+        while j < len(runs) and runs[j].get("link", "") == link:
+            j += 1
+        if link:
+            body = _nest_spans([dict(r, link="") for r in runs[i:j]], force_escape)
+            out.append(f"[{_label_md(body)}]({link})")
+        else:
+            out.append(_nest_spans(runs[i:j], force_escape))
+        i = j
+    return "".join(out)
+
+
+def _nest_spans(runs, force_escape):
     out, i = [], 0
     while i < len(runs):
         r = runs[i]

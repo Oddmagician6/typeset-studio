@@ -125,6 +125,7 @@ _PARK_UNDER = chr(0xE001)
 _PARK_BSL   = chr(0xE002)
 _PARK_BRK   = chr(0xE003)
 _PARK_BRACE = chr(0xE005)      # 0xE004 is doc_model's stand-in for a note
+_PARK_RBRK  = chr(0xE009)      # 0xE006-8 are doc_model's other stand-ins
 
 
 def _park_escapes(text):
@@ -133,6 +134,7 @@ def _park_escapes(text):
     text = text.replace(_BSL + '_', _PARK_UNDER)     # \_  -> literal _
     text = text.replace(_BSL + '[', _PARK_BRK)       # \[  -> literal [
     text = text.replace(_BSL + '{', _PARK_BRACE)     # \{  -> literal {
+    text = text.replace(_BSL + ']', _PARK_RBRK)      # \]  -> literal ] (in a link's words)
     return text
 
 
@@ -141,7 +143,22 @@ def _restore_escapes(text):
                 .replace(_PARK_UNDER, '_')
                 .replace(_PARK_BRK, '[')
                 .replace(_PARK_BRACE, '{')
+                .replace(_PARK_RBRK, ']')
                 .replace(_PARK_BSL, _BSL))
+
+
+def link_sub(repl, text):
+    """`LINK_RE.sub(repl, text)` on raw Markdown, skipping escaped brackets:
+    `\\[Draft](#gone)` is text, and a pass that unlinked it left `\\Draft`
+    (bug hunt 36.3). The escapes are parked across the match and put back
+    as typed, so the text is still Markdown afterwards."""
+    if _BSL not in text:
+        return LINK_RE.sub(repl, text)
+    done = LINK_RE.sub(repl, _park_escapes(text))
+    for park, ch in ((_PARK_STAR, '*'), (_PARK_UNDER, '_'), (_PARK_BRK, '['),
+                     (_PARK_BRACE, '{'), (_PARK_RBRK, ']'), (_PARK_BSL, _BSL)):
+        done = done.replace(park, _BSL + ch)
+    return done
 
 
 # A link is `[text](target)`. The target is deliberately restricted to things that
@@ -225,10 +242,11 @@ def heading_match(line):
     return None
 
 
-# an apostrophe that starts a word: the common elisions and a decade
+# an apostrophe that starts a word: the common elisions, a decade and a
+# shortened year (`Class of '97`, bug hunt 36.13)
 _ELISION_RE = re.compile(
     r"(?<![\w’])'(?=(?:tis|twas|twere|twill|twould|em|cause|cos|til|bout|round|cept"
-    r"|n'|n\b|ere|neath|gainst|nother|scuse)\b|\d0s\b)",
+    r"|n'|n\b|ere|neath|gainst|nother|scuse)\b|\d\ds?\b)",
     re.IGNORECASE)
 
 
@@ -248,14 +266,18 @@ def _smarten(text):
     # opens inside (`*"wait"*`, which this runs before) - a marker that itself
     # opens, after one of those: one closing a word (`*fox*'s`, `*no*"`) is
     # followed by an apostrophe or a closing quote
-    text = re.sub(r'((?:^|[\s(\[{—–])[*_]*)"', r'\1“', text, flags=re.MULTILINE)
+    # (or a single quote opening round it: `'"Hush," she said'`)
+    text = re.sub(r"((?:^|[\s(\[{—–‘]|(?:^|[\s(\[{—–])')[*_]*)\"", r'\1“', text,
+                  flags=re.MULTILINE)
     text = text.replace('"', '”')                         # remaining → closing
     # single quotes / apostrophes
     text = re.sub(r"(\w)'(\w)", r'\1’\2', text)          # contractions first
     # a word's lost opening letters are an apostrophe, not a quotation
     # (`'Tis`, `'twas`, `rock 'n' roll`, `the '90s`)
     text = _ELISION_RE.sub('’', text)
-    text = re.sub(r"((?:^|[\s(\[{—–])[*_]*)'", r'\1‘', text, flags=re.MULTILINE)
+    # a single quote opens after the same, or straight after an opening double
+    # quote (`"'Wait,' she said."`, bug hunt 36.13)
+    text = re.sub(r"((?:^|[\s(\[{—–“])[*_]*)'", r'\1‘', text, flags=re.MULTILINE)
     text = text.replace("'", '’')                         # remaining → closing/apostrophe
     # collapse multiple spaces
     text = re.sub(r'  +', ' ', text)
@@ -301,6 +323,16 @@ def _emph_span(tag):
 _GROUP_RE = re.compile('\x14(\\d+)\x15')
 
 
+# Underscore emphasis opens and closes only at a word's edge, as in CommonMark:
+# `first_name and last_name` stays as typed instead of italicising `name and
+# last` (bug hunt 36.5). Asterisks still work mid-word (`re*arrange*ment`).
+# Shared with doc_model.py and epub.py; doc_model.js spells it with \p{L}\p{N}.
+_U_OPEN, _U_CLOSE = r'(?<![^\W_])', r'(?![^\W_])'
+ITALIC_UNDER = _U_OPEN + r'_(?!\s)(.+?)(?<!\s)_' + _U_CLOSE
+BOLDITAL_UNDER = _U_OPEN + r'___(?!\s)(.+?)(?<!\s)___' + _U_CLOSE
+BOLDITAL_EITHER = r'\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*|' + BOLDITAL_UNDER
+
+
 # An emphasis marker that no closing marker follows made its pattern scan to
 # the end of the line from every opener: a paragraph of `*word *word ...` took
 # seconds per 10,000 words. A match can only end at a closing marker, so
@@ -309,11 +341,13 @@ _GROUP_RE = re.compile('\x14(\\d+)\x15')
 # character does). Keyed by pattern; each entry is (closer, its length).
 _CLOSERS = {
     r'\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*': (re.compile(r'(?<=\S)(?=\*\*\*)'), 3),
-    r'___(?!\s)(.+?)(?<!\s)___': (re.compile(r'(?<=\S)(?=___)'), 3),
-    r'\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*|___(?!\s)(.+?)(?<!\s)___':
-        (re.compile(r'(?<=\S)(?=\*\*\*|___)'), 3),
+    # a closer is only one an underscore span can end at (`(?![^\W_])`):
+    # the search stops at it, and the lookahead there sees the end of text
+    BOLDITAL_UNDER: (re.compile(r'(?<=\S)(?=___' + _U_CLOSE + ')'), 3),
+    BOLDITAL_EITHER:
+        (re.compile(r'(?<=\S)(?=\*\*\*|___' + _U_CLOSE + ')'), 3),
     r'(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)': (re.compile(r'(?<=\S)\*(?!\*)'), 1),
-    r'_(?!\s)(.+?)(?<!\s)_': (re.compile(r'(?<=\S)_'), 1),
+    ITALIC_UNDER: (re.compile(r'(?<=\S)_' + _U_CLOSE), 1),
 }
 
 
@@ -483,7 +517,7 @@ def _inline(text, smartquotes=True):
     # the later passes stay between the tags the earlier ones made: a `**`
     # inside a bold-italic span pairing with one after it (`***bold **a*** b**`)
     # crossed the tags again, which no XHTML parser (or ReportLab) accepts
-    text = _sub_between_tags(r'___(?!\s)(.+?)(?<!\s)___', r'<b><i>\1</i></b>', text)
+    text = _sub_between_tags(BOLDITAL_UNDER, r'<b><i>\1</i></b>', text)
     text = _sub_between_tags(r'\*\*(.+?)\*\*', _emph_span('b'), text)
     # The italic passes run on text that already carries <b>…</b>, and an
     # unpaired asterisk earlier in the line would otherwise pair with one inside
@@ -492,7 +526,7 @@ def _inline(text, smartquotes=True):
     # straddle a boundary. Note and link markers are left inside the segments, so
     # italics containing a note still work.
     text = _sub_between_tags(r'(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)', _emph_span('i'), text)
-    text = _sub_between_tags(r'_(?!\s)(.+?)(?<!\s)_', _emph_span('i'), text)
+    text = _sub_between_tags(ITALIC_UNDER, _emph_span('i'), text)
 
     if targets:
         # the link text keeps whatever emphasis it was given

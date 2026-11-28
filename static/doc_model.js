@@ -99,16 +99,18 @@
 
   // ---- inline emphasis patterns (mirror doc_model.py; bold-italic, then bold,
   // then italic). ***both*** is one run carrying both flags.
-  var BOLDITAL_RE     = /\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*|___(?!\s)(.+?)(?<!\s)___/g;
+  // underscores only at a word's edge (CommonMark; bug hunt 36.5)
+  var BOLDITAL_RE     = /\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*|(?<![\p{L}\p{N}])___(?!\s)(.+?)(?<!\s)___(?![\p{L}\p{N}])/gu;
   var BOLD_RE         = /\*\*(.+?)\*\*/g;
   var ITALIC_STAR_RE  = /(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)/g;
-  var ITALIC_UNDER_RE = /_(?!\s)(.+?)(?<!\s)_/g;
+  var ITALIC_UNDER_RE = /(?<![\p{L}\p{N}])_(?!\s)(.+?)(?<!\s)_(?![\p{L}\p{N}])/gu;
 
   // ---- escape layer (private-use codepoints, same scheme as Python) --------
   var BSL = '\\';
   var PARK_STAR = '', PARK_UNDER = '', PARK_BSL = '', PARK_BRK = '';
   var PARK_NOTE = '';      // stands in for one `[^label]` during emphasis
   var PARK_BRACE = '\uE005';
+  var PARK_RBRK = '\uE009';    // a literal `]`, escaped in a link's words (36.4)
   var PARK_INDEX = '\uE006';   // stands in for one `{index: term}` likewise
   var PARK_ANCHOR = '', PARK_PAGE = '';   // one `{#name}`, one `{page: name}`
   var MARK_SPLIT = new RegExp('([' + PARK_NOTE + PARK_INDEX + PARK_ANCHOR + PARK_PAGE + '])');
@@ -124,13 +126,15 @@
                .split(BSL + '*').join(PARK_STAR)  // \* -> literal *
                .split(BSL + '_').join(PARK_UNDER)  // \_ -> literal _
                .split(BSL + '[').join(PARK_BRK)    // \[ -> literal [
-               .split(BSL + '{').join(PARK_BRACE); // \{ -> literal {
+               .split(BSL + '{').join(PARK_BRACE)  // \{ -> literal {
+               .split(BSL + ']').join(PARK_RBRK);  // \] -> literal ]
   }
   function restoreEscapes(text) {
     return text.split(PARK_STAR).join('*')
                .split(PARK_UNDER).join('_')
                .split(PARK_BRK).join('[')
                .split(PARK_BRACE).join('{')
+               .split(PARK_RBRK).join(']')
                .split(PARK_BSL).join(BSL);
   }
   function escapeAll(text) {
@@ -329,6 +333,10 @@
     }).join('') + mark;
   }
 
+  // A link's words with each `]` escaped: bare, it ended the label early and the
+  // link printed as text (bug hunt 36.4). Mirrors doc_model._label_md.
+  function labelMd(md) { return md.split(']').join(BSL + ']'); }
+
   function emitRuns(runs, forceEscape, marks) {
     var parts = [], i = 0;
     while (i < runs.length) {
@@ -341,7 +349,7 @@
         inner.push(emphMd(runs.slice(k, m), forceEscape, marks));
         k = m;
       }
-      parts.push(link ? '[' + inner.join('') + '](' + link + ')' : inner.join(''));
+      parts.push(link ? '[' + labelMd(inner.join('')) + '](' + link + ')' : inner.join(''));
       i = j;
     }
     return parts.join('');
@@ -371,9 +379,24 @@
 
   // A stretch of runs sharing italics (or bold) with others inside it that
   // add the other emphasis, written as the outer mark round the inner spans.
-  // null when a link is among them: its brackets would cross the marks.
+  // A link is nested on its own inside its brackets, so the marks never cross
+  // them (`[*a **b** c*](url)`, bug hunt 36.1).
   function emitNested(runs, forceEscape) {
-    if (runs.some(function (r) { return r.link; })) return null;
+    var out = '', i = 0;
+    while (i < runs.length) {
+      var link = runs[i].link || '', j = i;
+      while (j < runs.length && (runs[j].link || '') === link) j++;
+      if (link) {
+        var bare = runs.slice(i, j).map(function (r) { var c = copyRun(r); c.link = ''; return c; });
+        out += '[' + labelMd(nestSpans(bare, forceEscape)) + '](' + link + ')';
+      } else {
+        out += nestSpans(runs.slice(i, j), forceEscape);
+      }
+      i = j;
+    }
+    return out;
+  }
+  function nestSpans(runs, forceEscape) {
     var out = '', i = 0;
     while (i < runs.length) {
       var key = runs[i].italic && !runs[i].bold ? 'italic'

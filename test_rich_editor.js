@@ -471,6 +471,23 @@ f.onload = function () {
     loadMd('# One\n\na 0 b *c 0* **d**\n');
     return JSON.stringify(getMd());
   });
+  run('bh36-nested-in-link', function () {
+    // nested emphasis inside a link survives a save
+    var md = '[*before **bold** after*](https://example.test) and *a* [*b **c** d*](#x)\n';
+    return w.DocModel.toMarkdown(w.DocModel.fromMarkdown(md));
+  });
+  run('bh36-label-bracket', function () {
+    // a link whose words hold brackets is written with `\]`, and reads back
+    var md = w.DocModel.toMarkdown([{ type: 'para', runs: [
+      { text: 'Map [draft]', bold: false, italic: false, link: 'https://example.test/map' }] }]);
+    var back = w.DocModel.fromMarkdown(md)[0].runs;
+    return md + ' / ' + back.length + ' ' + back[0].text + ' ' + back[0].link;
+  });
+  run('bh36-intraword-underscore', function () {
+    // underscores inside a word are no emphasis
+    var runs = w.DocModel._parseInline('Use first_name and last_name, _this_ one.');
+    return runs.map(function (r) { return (r.italic ? 'i:' : '') + r.text; }).join('|');
+  });
   run('bh22-wrap-legacy-blank', function () {
     return w.DocModel.wrapUnfenced('___\n\n> ## Ash Drake\n> *Large dragon*\n> - **AC** 15\n\nAfter.\n');
   });

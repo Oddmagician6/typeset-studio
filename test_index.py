@@ -134,8 +134,13 @@ def parse_index(lines):
     A line that is only numbers continues the entry above it."""
     out, main, last = {}, None, None
     stop = lines.index(bookindex.CR_HEADING) if bookindex.CR_HEADING in lines else len(lines)
+    prev = ''
     for line in lines[:stop]:
-        if line == bookindex.HEADING or re.fullmatch(r'[A-ZÅ]', line) or re.fullmatch(r'\d+', line):
+        # a lone number is a folio, unless the entry above ends in a comma:
+        # then it is that entry's last page, wrapped onto a line of its own
+        lone = re.fullmatch(r'\d+', line) and not prev.endswith(',')
+        prev = line
+        if line == bookindex.HEADING or re.fullmatch(r'[A-ZÅ]', line) or lone:
             continue
         m = re.match(r'^(.*?)((?:,\s*\d+(?:–\d+)?)+),?$', line)
         if re.fullmatch(r'[\d–,\s]+', line) and last:
