@@ -455,6 +455,22 @@ f.onload = function () {
     loadMd('# Salt \\| Ash | Ana Vale\n\nText.\n');
     return q('.wb-chapter').textContent + ' / ' + q('.wb-chapter').dataset.byline + ' / ' + getMd();
   });
+  // ---- bug hunt round 8, section 33: regressions from 1.16.1-1.16.2
+  run('bh33-title-end-pipe', function () {
+    // a title ending in a literal pipe keeps it, written back escaped
+    loadMd('# Salt \\| | Ada Vale\n\nText.\n');
+    return q('.wb-chapter').textContent + ' / ' + q('.wb-chapter').dataset.byline + ' / ' + getMd();
+  });
+  run('bh33-unmatched-bracket', function () {
+    // an unmatched `[` is no link label: the byline is still the byline
+    loadMd('# Salt [Draft | Ada Vale\n\nText.\n');
+    return q('.wb-chapter').textContent + ' / ' + q('.wb-chapter').dataset.byline;
+  });
+  run('bh33-span-sentinel', function () {
+    // the emphasis parser's own sentinel, typed as text, stays text
+    loadMd('# One\n\na 0 b *c 0* **d**\n');
+    return JSON.stringify(getMd());
+  });
   run('bh22-wrap-legacy-blank', function () {
     return w.DocModel.wrapUnfenced('___\n\n> ## Ash Drake\n> *Large dragon*\n> - **AC** 15\n\nAfter.\n');
   });

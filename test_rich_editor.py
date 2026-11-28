@@ -222,6 +222,9 @@ EXPECT = {
     'bh29-nested-emphasis': 'before bold after | 3 em | 1 strong | # One\n\n*before **bold** after*\n',
     'bh31-byline-cleared-title': '# | Ana Vale\n\nText.\n',
     'bh31-title-pipe': 'Salt | Ash / Ana Vale / # Salt \\| Ash | Ana Vale\n\nText.\n',
+    'bh33-title-end-pipe': 'Salt | / Ada Vale / # Salt \\| | Ada Vale\n\nText.\n',
+    'bh33-unmatched-bracket': 'Salt [Draft / Ada Vale',
+    'bh33-span-sentinel': json.dumps('# One\n\na 0 b *c 0* **d**\n', ensure_ascii=False),
 }
 
 

@@ -744,16 +744,19 @@ def _byline_split_at(title_line):
             depth += 1
         elif c == ']':
             depth = max(0, depth - 1)
-        elif c == '|' and not depth and title_line[i - 1:i] == ' ' \
-                and title_line[i + 1:i + 2] == ' ':
+        elif c == '|' and title_line[i - 1:i] == ' ' \
+                and title_line[i + 1:i + 2] == ' ' \
+                and (not depth or ']' not in title_line[i + 1:]):
+            # an unmatched `[` (no `]` ahead) is no link label
             return i - 1
     return -1
 
 
 def escape_title_pipes(title):
     """A title's literal ` | ` (or leading `| `) escaped, so it does not read
-    back as the byline separator: `Salt | Ash` -> `Salt \\| Ash`."""
-    return re.sub(r'(^|(?<= ))\|(?= )', lambda m: m.group(1) + '\\|', title)
+    back as the byline separator: `Salt | Ash` -> `Salt \\| Ash`. A pipe at
+    the end is escaped too: the separator's space would follow it."""
+    return re.sub(r'(^|(?<= ))\|(?= |$)', lambda m: m.group(1) + '\\|', title)
 
 
 def _split_byline(title_line):

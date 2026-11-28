@@ -75,14 +75,15 @@
       if (c === '\\' || (i && t.charAt(i - 1) === '\\')) continue;
       if (c === '[') depth++;
       else if (c === ']') depth = Math.max(0, depth - 1);
-      else if (c === '|' && !depth && t.charAt(i - 1) === ' ' && t.charAt(i + 1) === ' ') return i - 1;
+      else if (c === '|' && t.charAt(i - 1) === ' ' && t.charAt(i + 1) === ' ' &&
+               (!depth || t.indexOf(']', i + 1) < 0)) return i - 1;   // unmatched `[` is no label
     }
     return -1;
   }
 
   function escapeTitlePipes(title) {
     // mirrors manuscript.escape_title_pipes: `Salt | Ash` -> `Salt \| Ash`
-    return title.replace(/(^|(?<= ))\|(?= )/g, '$1\\|');
+    return title.replace(/(^|(?<= ))\|(?= |$)/g,'$1\\|');
   }
 
   function splitByline(titleLine) {
@@ -213,12 +214,15 @@
   // spans instead, `*before **bold** after*` showed its outer asterisks here
   // while the PDF and the ebook set it in italics (bug hunt 29.12).
   var SPAN_OPEN = '', SPAN_CLOSE = '';
+  var SPAN_LIT = '\uE01D';   // follows a literal SPAN_OPEN in the text (33.7)
+  var SPAN_LIT_RE = new RegExp(SPAN_OPEN + SPAN_LIT, 'g');
+  var SPAN_OPEN_RE = new RegExp(SPAN_OPEN, 'g');
   var SPAN_RE = new RegExp(SPAN_OPEN + '(\\d+)' + SPAN_CLOSE, 'g');
 
   function emphasisPass(pieces, re, bold, italic) {
     var spans = [], flat = '';
     pieces.forEach(function (p) {
-      if (typeof p === 'string') { flat += p; return; }
+      if (typeof p === 'string') { flat += p.replace(SPAN_OPEN_RE, SPAN_OPEN + SPAN_LIT); return; }
       spans.push({ bold: p.bold, italic: p.italic,
                    kids: emphasisPass(p.kids, re, bold, italic) });
       flat += SPAN_OPEN + (spans.length - 1) + SPAN_CLOSE;
@@ -226,11 +230,11 @@
     function unflat(str) {
       var out = [], pos = 0;
       eachMatch(SPAN_RE, str, function (m) {
-        if (m.index > pos) out.push(str.slice(pos, m.index));
+        if (m.index > pos) out.push(str.slice(pos, m.index).replace(SPAN_LIT_RE, SPAN_OPEN));
         out.push(spans[+m[1]]);
         pos = m.index + m[0].length;
       });
-      if (pos < str.length) out.push(str.slice(pos));
+      if (pos < str.length) out.push(str.slice(pos).replace(SPAN_LIT_RE, SPAN_OPEN));
       return out;
     }
     var out = [];

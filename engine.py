@@ -3556,6 +3556,8 @@ class BookDoc(BaseDocTemplate):
             # are taken on the page after
             self._body_last = self.canv.getPageNumber()
         pos = getattr(flowable, '_ts_pos', None)
+        if pos is None:
+            pos = getattr(self, '_split_pos', None)
         if pos is not None:
             self._pos_hits.setdefault(pos, self.canv.getPageNumber())
         tag = getattr(flowable, '_ts_heading', None)
@@ -3701,7 +3703,14 @@ class BookDoc(BaseDocTemplate):
             for item in reversed(seq):
                 flowables.insert(0, item)
             return
-        BaseDocTemplate.handle_flowable(self, flowables)
+        # a split draws its first piece inside this call, a new flowable
+        # without the block's place: afterFlowable takes it from here, not
+        # the continuation's page (bug hunt 33.8)
+        self._split_pos = getattr(f, '_ts_pos', None)
+        try:
+            BaseDocTemplate.handle_flowable(self, flowables)
+        finally:
+            self._split_pos = None
         if flowables and flowables[0] is not f:
             _keep_pos(f, flowables[0])          # split: the rest goes on
 

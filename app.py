@@ -134,7 +134,10 @@ def exc_words(exc):
     with its file inside the data folder - its str() carried the absolute path
     (bug hunt 32.11). The log keeps the full traceback."""
     if isinstance(exc, OSError):
-        where = f' ({data_path(exc.filename)})' if getattr(exc, 'filename', None) else ''
+        # a rename's blocked file is its destination (filename2), not the
+        # temporary source (bug hunt 33.12)
+        name = getattr(exc, 'filename2', None) or getattr(exc, 'filename', None)
+        where = f' ({data_path(name)})' if name else ''
         return os_problem(exc) + where
     return str(exc)
 

@@ -255,6 +255,7 @@ def _note_runs(text):
 
 
 _SPAN_OPEN, _SPAN_CLOSE = '', ''
+_SPAN_LIT = chr(0xE01D)   # follows a literal _SPAN_OPEN in the text (33.7)
 _SPAN_RE = re.compile(_SPAN_OPEN + r'(\d+)' + _SPAN_CLOSE)
 
 
@@ -267,21 +268,25 @@ def _emphasis_pass(pieces, rx, bold, italic):
     spans, flat = [], []
     for p in pieces:
         if isinstance(p, str):
-            flat.append(p)
+            # the text's own sentinel, marked so it never reads as a span
+            flat.append(p.replace(_SPAN_OPEN, _SPAN_OPEN + _SPAN_LIT))
             continue
         spans.append((p[0], p[1], _emphasis_pass(p[2], rx, bold, italic)))
         flat.append(f'{_SPAN_OPEN}{len(spans) - 1}{_SPAN_CLOSE}')
     flat = ''.join(flat)
 
+    def text(t):
+        return t.replace(_SPAN_OPEN + _SPAN_LIT, _SPAN_OPEN)
+
     def unflat(chunk):
         out, pos = [], 0
         for m in _SPAN_RE.finditer(chunk):
             if m.start() > pos:
-                out.append(chunk[pos:m.start()])
+                out.append(text(chunk[pos:m.start()]))
             out.append(spans[int(m.group(1))])
             pos = m.end()
         if pos < len(chunk):
-            out.append(chunk[pos:])
+            out.append(text(chunk[pos:]))
         return out
 
     out, pos = [], 0
