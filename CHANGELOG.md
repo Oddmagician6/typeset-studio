@@ -8,6 +8,72 @@ line here.
 
 ---
 
+## 1.16.3 — 29 November 2026
+
+A bug-fix release: round eight of the bug hunt, covering saving, pictures,
+and how inline formatting and typography come out in print and ebook.
+
+### Fixed
+
+**Saving and History**
+
+- Uploading a picture, font or cover with the same name as one the book
+  already uses no longer writes over it, and if the book can't be saved the
+  upload is dropped rather than left behind.
+- When a page is added or renamed and the book then fails to save, the
+  manuscript is put back instead of pointing at a design that isn't there.
+- An old Book settings tab no longer switches off a cover chosen in another
+  tab: only fields you actually changed are saved.
+- The Page Plan keeps a History version from before its first change.
+- Two new styles or cover templates given the same name at once no longer
+  overwrite each other.
+- Restore defaults no longer undoes a deletion made while it ran, and
+  half-finished Fonts and Figures uploads no longer show up in the pickers.
+- A failed rename names the file it couldn't replace.
+
+**Pictures**
+
+- 16-bit greyscale scans no longer print with their midtones washed out to
+  white, and a rotated PNG with transparency no longer prints the
+  missing-picture box.
+- Page backgrounds respect a photo's rotation and keep their transparency.
+- A cut-short JPEG is refused when you upload it, and the PDF and EPUB checks
+  flag a damaged picture.
+- The print checks warn when an interior figure will print below 200 dpi,
+  and the EPUB checks name a designed page whose picture is missing.
+- Tall full-page figures keep their shape in the ebook.
+- Word import keeps alt text that contains quotation marks, and no longer
+  reuses a Figures picture of the same name with different contents.
+- Deleting a figure that the manuscript names with stray spaces
+  (`src=" map.png "`) is caught as in use.
+- Page Plan thumbnails update when their art changes or goes missing.
+
+**Text and formatting**
+
+- Underscores inside words (`first_name and last_name`) stay as typed
+  instead of turning the text between them italic.
+- Rich mode keeps nested emphasis inside a link (`[*a **b** c*](…)`), and a
+  pasted link whose words contain brackets stays a link.
+- A title ending in a literal `|` keeps it, and a stray `[` in a title no
+  longer swallows the byline.
+- Smart quotes: a single quote inside a double opens the right way
+  (`“‘Wait,’`), and an abbreviated year reads `’97`.
+- An escaped link (`\[Draft](#gone)`) in a tagline, byline or quote source
+  prints as typed.
+- In the ebook, table captions and quote sources read escapes as the PDF
+  does, and a telegram keeps its clickable note number.
+- Small-caps table headers keep their links in the PDF.
+- A raised initial that is a whole word (`I was late`) keeps its space, and
+  copied text reads in the right order.
+- A link target in front of a very long word no longer pushes the word past
+  the edge of the page.
+- A `##` subhead no longer sits alone at the bottom of a page.
+- Hyphenation treats a word with emphasis partway through it as one word.
+- In two columns, a heading that moves to the next column no longer leaves a
+  gap halfway through it.
+- The ebook's page list points a table split over two pages at the page
+  where its first rows print.
+
 ## 1.16.2 — 27 November 2026
 
 A bug-fix release: the rest of round seven of the bug hunt, covering the
