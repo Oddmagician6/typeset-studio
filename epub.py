@@ -6,6 +6,7 @@ Reuses the same parsed manuscript structure as engine.py.
 
 import bisect
 import html
+import io
 import os
 import re
 import threading
@@ -46,6 +47,29 @@ def _num_label(fmt, n):
 
 
 _NOTE_MARK_RE = re.compile(r'<note n="(\d+)" id="[\w\-]+"/>')
+_NOTEREF_HTML_RE = re.compile(r'<sup class="noteref"[^>]*>.*?</sup>')
+
+
+def _telegram_html(markup):
+    """A telegram paragraph: its plain text upper-cased, as the PDF prints it.
+    Upper-casing the markup made `&amp;` the undefined `&AMP;` (and changed
+    link targets), so the whole chapter failed to load. A note reference stays
+    where it is, a linked superscript as the PDF keeps it: flattened, it read
+    `ARRIVAL.1` and its return link went to the paragraph's start (bug hunt
+    36.8). The other anchors and index targets stay as empty spans before its
+    words: dropped with the rest of the markup, every link to them dangled."""
+    def caps(t):
+        return html.escape(_plain_markup(t).upper(), quote=False)
+    out, pos = [], 0
+    for m in _NOTEREF_HTML_RE.finditer(markup):
+        out.append(caps(markup[pos:m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(caps(markup[pos:]))
+    rest = _NOTEREF_HTML_RE.sub('', markup)
+    keep = ''.join(f'<span id="{i}"></span>' for i in
+                   re.findall(r'<\w+\b[^>]*\bid="([^"]+)"[^>]*>', rest))
+    return keep + ''.join(out)
 
 # matter.SECTIONS' `style` -> the CSS class the page body carries
 _MATTER_CSS = {'dedication': 'matter-dedication', 'epigraph': 'matter-epigraph',
@@ -383,79 +407,22 @@ def _text_to_html(text):
     return html.escape(text or '', quote=False)
 
 
-_EMPH_TAG_RE = re.compile(r'</?(?:strong|em)>')
+def _md_emph_to_html(text, smartquotes=False):
+    """Convert raw author Markdown (links, emphasis, escapes) to HTML.
 
-
-def _sub_between_emph(pattern, repl, text):
-    """Apply an emphasis substitution to the stretches between the tags emitted so far.
-
-    Mirrors manuscript._sub_between_tags: an unpaired marker earlier in the line
-    would otherwise pair with one inside a span already emitted, producing tags
-    that cross — which is not well-formed XHTML.
-    """
-    out, pos = [], 0
-    for m in _EMPH_TAG_RE.finditer(text):
-        out.append(re.sub(pattern, repl, text[pos:m.start()]))
-        out.append(m.group(0))
-        pos = m.end()
-    out.append(re.sub(pattern, repl, text[pos:]))
-    return ''.join(out)
-
-
-def _md_emph_to_html(text, smartquotes=None):
-    """Escape XML, then convert Markdown links and emphasis to HTML.
-
-    Mirrors manuscript._inline (links carved out first, then bold-italic, bold,
-    italic) for the places that render **raw author text** — the matter pages and
-    the contributors list — rather than already-parsed manuscript blocks. The PDF
-    runs the same text through `_ms_inline`, so without this the ebook showed
-    literal asterisks and dropped every link on the Also By page.
+    For the places that render **raw author text** — the matter pages, the
+    contributors list, a byline or tagline, a table caption, a quote source —
+    rather than already-parsed manuscript blocks. The PDF runs the same text
+    through `_ms_inline`, and so does this: a mirror of it here missed the
+    backslash escapes (`\\*keep\\*` came out emphasised, its backslashes
+    printed) and smart punctuation. Captions and quote sources used that mirror
+    until bug hunt 36.9; the PDF reads them with smart punctuation off, as here.
     """
     # an index marker on a matter page has nowhere to point: it prints nothing,
-    # and so do an anchor and a page reference there
-    for rx in (_MS_INDEX_SRC_RE, _MS_ANCHOR_SRC_RE, _MS_PAGE_SRC_RE):
+    # and so do an anchor, a page reference and a note reference there
+    for rx in (_MS_INDEX_SRC_RE, _MS_ANCHOR_SRC_RE, _MS_PAGE_SRC_RE, _MS_NOTE_REF_RE):
         text = re.sub(r'(?<!\\)' + rx.pattern, '', text)
-    if smartquotes is not None:
-        # the same pass the PDF runs this text through (engine._matter_page):
-        # a mirror of it here missed the backslash escapes (`\*keep\*` came
-        # out emphasised, its backslashes printed) and smart punctuation
-        text = re.sub(r'(?<!\\)' + _MS_NOTE_REF_RE.pattern, '', text)
-        return _markup_to_html(_ms_inline(text, smartquotes))
-    text = html.escape(text, quote=False)
-
-    targets = []
-
-    def _stash(m):
-        # the link is one opaque token while emphasis is matched: a span that
-        # began outside it and ended inside (`**[a**](u)`) crossed the tags,
-        # and the chapter was no longer well-formed XHTML
-        targets.append((m.group(2), m.group(1)))
-        return f'\x00{len(targets) - 1}\x01'
-
-    def _emph(t):
-        # Bold-italic first, and as one span — the same reason manuscript._inline
-        # does. Left to the ** and * passes below, ***x*** comes out cross-nested
-        # (<strong><em>x</strong></em>): not well-formed XHTML, so the page fails
-        # epubcheck and strict readers refuse it. ___x___ needs the same pass or its
-        # underscores survive into the text as literals.
-        t = re.sub(r'\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*', r'<strong><em>\1</em></strong>', t)
-        t = re.sub(r'___(?!\s)(.+?)(?<!\s)___', r'<strong><em>\1</em></strong>', t)
-        t = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', t)
-        t = _sub_between_emph(r'(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)', r'<em>\1</em>', t)
-        t = _sub_between_emph(r'_(?!\s)(.+?)(?<!\s)_', r'<em>\1</em>', t)
-        return t
-
-    text = _emph(_LINK_RE.sub(_stash, text))
-    if targets:
-        # the address was escaped with the rest of the text: undone first, or
-        # `?a=1&b=2` reached the shop as `&amp;b=2`
-        text = re.sub(
-            r'\x00(\d+)\x01',
-            lambda m: '<a href="%s">%s</a>'
-                      % (html.escape(html.unescape(targets[int(m.group(1))][0]), quote=True),
-                         _emph(targets[int(m.group(1))][1])),
-            text)
-    return _resolve_anchors(text)
+    return _markup_to_html(_ms_inline(text, bool(smartquotes)))
 
 
 # ---------------------------------------------------------------- CSS
@@ -618,7 +585,7 @@ section.statblock .sb-entry-name { font-weight: bold; font-style: italic; }
 figure.figure { margin: 1.4em 0; padding: 0; text-align: center; page-break-inside: avoid; }
 figure.figure img { max-width: 100%; height: auto; }
 figure.figure-full { page-break-before: always; page-break-after: always; margin: 0; }
-figure.figure-full img { max-height: 92vh; }
+figure.figure-full img { max-height: 92vh; width: auto; }
 figure.designed-page img { max-height: 100vh; width: auto; max-width: 100%; }
 figure.figure figcaption { font-size: 0.85em; font-style: italic; color: #555; text-indent: 0; margin-top: 0.5em; }
 p.figure-missing { text-indent: 0; color: #777; font-size: 0.85em; }
@@ -905,6 +872,10 @@ def _figure_html(caption_paras, attrs, figures):
     # a page of its own, inside the margins or to the edge (a reader has no bleed)
     cls = 'figure figure-full' if str(attrs.get('full', '')).strip().lower() \
         in ('1', 'yes', 'true', 'page', 'bleed') else 'figure'
+    if style and cls == 'figure figure-full':
+        # a page of its own: its width is a limit, not a size. A fixed width
+        # with the 92vh height cap squashed a tall portrait (bug hunt 35.12)
+        style = style.replace('"width:', '"max-width:')
     out = [f'  <figure class="{cls}">']
     if href:
         out.append(f'    <img src="{href}" alt="{alt}"{style}/>')
@@ -1306,15 +1277,8 @@ def _chapter_xhtml(idx, chapter, preset, figures=None, number=None, art_href='',
                 # a telegram is its plain text upper-cased, as the PDF prints it:
                 # upper-casing the markup made `&amp;` the undefined `&AMP;`
                 # (and changed link targets), so the whole chapter failed to load
-                body_text = (html.escape(_plain_markup(btext).upper(), quote=False)
-                             if btype == 'telegram' else _markup_to_html(btext))
-                if btype == 'telegram':
-                    # the anchors and index targets in it stay, as empty
-                    # spans before its words: dropped with the rest of the
-                    # markup, every link and index entry to them dangled
-                    keep = ''.join(f'<span id="{i}"></span>' for i in
-                                   re.findall(r'<\w+\b[^>]*\bid="([^"]+)"[^>]*>', btext))
-                    body_text = keep + body_text
+                body_text = (_telegram_html(btext) if btype == 'telegram'
+                             else _markup_to_html(btext))
                 cls_p = ' class="no-indent"' if bi == 0 else ''
                 lines.append(f'    <p{cls_p}>{body_text}</p>')
             lines.append('  </div>')
@@ -1575,7 +1539,7 @@ def check(path):
 
         # a picture's bytes must be what its media type says: a BMP renamed
         # .png went in as image/png, which a reader may refuse to show
-        wrong = []
+        wrong, damaged = [], []
         for i in items.values():
             if not i['type'].startswith('image/') or full(i['href']) not in infos:
                 continue
@@ -1588,9 +1552,22 @@ def check(path):
                     'image/svg+xml' if b'<' in head[:16] else '')
             if kind != i['type']:
                 wrong.append(f'{i["href"]} ({kind or "not a picture a reader shows"})')
+            elif kind in ('image/png', 'image/jpeg', 'image/gif'):
+                # its header reads, but does all of it? A JPEG cut off part
+                # way went in as a picture no reader can finish (35.8)
+                try:
+                    import engine
+                    with zf.open(full(i['href'])) as fh:
+                        engine.decode_image(io.BytesIO(fh.read()))
+                except Exception as exc:
+                    if type(exc).__name__ != 'DecompressionBombError':
+                        damaged.append(i['href'])
         if wrong:
             add('Picture formats', False, 'Not the format the book declares: '
                 + ', '.join(wrong[:3]) + ' - save it as PNG or JPEG and upload it again')
+        if damaged:
+            add('Damaged pictures', False, 'Cut short or damaged, so a reader can’t show all of it: '
+                + ', '.join(damaged[:3]) + ' - save it again and upload it again')
 
         if imgs:
             add('Image alt text', not no_alt,

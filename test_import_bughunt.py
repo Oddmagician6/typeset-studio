@@ -134,11 +134,13 @@ A.PROJECT_MS_DIR = os.path.join(TMP, 'ms')
 os.makedirs(A.PROJECT_MS_DIR)
 open(os.path.join(A.PROJECT_MS_DIR, 'bk.DOCX'), 'wb').write(b'old')
 stale = []
-A._replace_file('bk', b'new', 'bk.docx', 'bk.DOCX', stale)
+# (since 34.2 a name the book has now is never written over: the upload
+# may take bk.1.docx)
+got = A._replace_file('bk', b'new', 'bk.docx', 'bk.DOCX', stale, [])
 A._drop_files(stale)
 check('the new manuscript is still there',
-      os.path.exists(os.path.join(A.PROJECT_MS_DIR, 'bk.docx'))
-      and open(os.path.join(A.PROJECT_MS_DIR, 'bk.docx'), 'rb').read() == b'new',
+      os.path.exists(os.path.join(A.PROJECT_MS_DIR, got))
+      and open(os.path.join(A.PROJECT_MS_DIR, got), 'rb').read() == b'new',
       os.listdir(A.PROJECT_MS_DIR))
 src = open(os.path.join(HERE, 'app.py'), encoding='utf-8').read()
 check('a new book stores its manuscript extension in lower case',

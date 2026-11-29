@@ -623,7 +623,8 @@
       var REASONS = {restore: 'before going back',
                      replaced: 'before a new manuscript was uploaded',
                      conflict: 'not saved - changed elsewhere',
-                     overwritten: 'saved over from another window'};
+                     overwritten: 'saved over from another window',
+                     plan: 'before the page plan changed'};
       function renderHistory(snaps, force){
         // Autosave refreshes this list; repainting it when nothing has changed
         // would throw away a half-made decision (a Restore waiting on "Sure?")

@@ -323,7 +323,9 @@ finally:
     A.list_presets = real_presets
 proj = A.load_project('word2')
 check('an upload racing an editor save points at the upload',
-      proj['manuscript_file'] == 'word2.txt', proj['manuscript_file'])
+      proj['manuscript_file'] in ('word2.txt', 'word2.1.txt')     # see 34.2
+      and b'Uploaded.' in open(os.path.join(A.PROJECT_MS_DIR, proj['manuscript_file']), 'rb').read(),
+      proj['manuscript_file'])
 check('and the draft the editor wrote meanwhile is not left behind',
       not os.path.exists(os.path.join(A.PROJECT_MS_DIR, 'word2.md')))
 

@@ -39,7 +39,8 @@ from manuscript import (_inline as _ms_inline_raw, book_anchors as _ms_book_anch
                         book_targets as _ms_targets,
                         ANCHOR_TAG_RE as _MS_ANCHOR_TAG_RE,
                         PAGEREF_TAG_RE as _MS_PAGEREF_TAG_RE,
-                        CELL_SEP as _MS_CELL, LINK_RE as _MS_LINK_RE)
+                        CELL_SEP as _MS_CELL, LINK_RE as _MS_LINK_RE,
+                        link_sub as _ms_link_sub)
 
 
 def _ms_inline(text, smartquotes=True):
@@ -301,6 +302,18 @@ def cover_fonts_missing(tpl):
 _READABLE = {}
 
 
+def decode_image(src):
+    """Decode an image file (a path or a file object) all the way through,
+    raising if it can't be, and return its format: Pillow's verify() reads
+    only the header, so a JPEG cut off part way passed it. A JPEG is decoded
+    at an eighth of its size, which still reads every byte of it."""
+    with PILImage.open(src) as im:
+        if im.format == 'JPEG':
+            im.draft(im.mode, (max(1, im.size[0] // 8), max(1, im.size[1] // 8)))
+        im.load()
+        return im.format
+
+
 def picture_unreadable(path):
     """True for a file that is there but isn't a picture anything can draw (cut
     short, damaged, or not an image at all). Such a file was left off a cover, or
@@ -314,14 +327,13 @@ def picture_unreadable(path):
         try:
             from reportlab.lib.utils import ImageReader
             iw, ih = ImageReader(path).getSize()
-            with open(path, 'rb') as f:
-                jpeg = f.read(3) == b'\xff\xd8\xff'
-            # a JPEG goes into the PDF as it is, never decoded, so it draws
-            # whenever its header reads; anything else is decoded to be drawn
-            if _HAVE_PIL and not jpeg:
+            # decoded all the way through, a JPEG too: one cut short went
+            # into the PDF whole yet was decoded when turned upright or
+            # scaled down - a missing-image box - and the ebook shipped the
+            # broken bytes (bug hunt 35.8)
+            if _HAVE_PIL:
                 try:
-                    with PILImage.open(path) as im:
-                        im.load()
+                    decode_image(path)
                 except PILImage.DecompressionBombError:
                     pass             # merely very large: that is not damage
             _READABLE[key] = iw > 0 and ih > 0
@@ -571,8 +583,26 @@ def _upright(path):
     if _HAVE_PIL:
         try:
             with PILImage.open(path) as im:
-                if _exif_orientation(im) != 1:
-                    return ImageOps.exif_transpose(im)
+                deep = im.mode in ('I', 'F') or im.mode.startswith('I;')
+                if _exif_orientation(im) == 1 and not deep:
+                    return path
+                out = ImageOps.exif_transpose(im)
+                if deep:
+                    # a 16-bit grey scan: ReportLab's RGB conversion clips
+                    # every sample past 255, printing the midtones white
+                    # (bug hunt 35.1). Scale it down to 8 bits first.
+                    hi = out.getextrema()[1]
+                    if out.mode != 'F':
+                        out = out.convert('I')
+                    if hi > 255:
+                        out = out.point(lambda v: v * (255.0 / 65535))
+                    out = out.convert('L')
+                if out.mode == 'P' and 'transparency' in out.info:
+                    # the turned copy is no longer a PNG to ReportLab, which then
+                    # misread the alpha table as a palette and printed the
+                    # missing-image box (bug hunt 35.6)
+                    out = out.convert('RGBA')
+                return out
         except Exception:
             pass
     return path
@@ -2965,6 +2995,7 @@ class ColumnRun(Flowable):
         """Set one column from the head of `queue`: (placed, used, rest)."""
         placed, y, prev = [], 0.0, 0.0
         queue = list(queue)
+        split = None                 # (first piece, the whole, piece count)
         while queue:
             f = queue[0]
             w, h = f.wrapOn(canv, cw, 0xfffffff)
@@ -2987,6 +3018,7 @@ class ColumnRun(Flowable):
                     if h0 <= room + _COL_EPS:
                         placed.append((parts[0], y + gap, h0, w0))
                         queue[0:1] = parts[1:]
+                        split = (parts[0], f, len(parts))
             break
         if queue:
             # a heading never ends a column: it goes over with what it heads
@@ -3002,7 +3034,14 @@ class ColumnRun(Flowable):
             # unless that has been tried: then what it heads is as tall as a
             # column, and the heading may stand alone rather than fail the book.
             if keep < len(placed) and (keep > 0 or not self._lone_heading_ok()):
-                queue[0:0] = [it[0] for it in placed[keep:]]
+                back = [it[0] for it in placed[keep:]]
+                if split and back[-1] is split[0]:
+                    # a heading split at the column's foot goes over whole:
+                    # as two pieces the second set the heading's space
+                    # before again, a gap halfway through it (bug hunt 36.7)
+                    back[-1] = split[1]
+                    del queue[:split[2] - 1]
+                queue[0:0] = back
                 placed = placed[:keep]
         used = (placed[-1][1] + placed[-1][2]) if placed else 0.0
         return placed, used, queue
@@ -3265,10 +3304,13 @@ class RaisedInitial(Flowable):
     """
     SCALE = 1.9          # initial size as a multiple of the body size
 
-    def __init__(self, cap, rest, body_style, cap_font, _part=None):
+    def __init__(self, cap, rest, body_style, cap_font, _part=None, word_gap=False):
         super().__init__()
         self.body, self.cap_font = body_style, cap_font
         self._cap, self._rest = cap, rest
+        # the initial is a whole word (`I was late`): its word space stays,
+        # where the next word used to start flush against it (bug hunt 36.6)
+        self._gap = word_gap
         self._part = _part          # already-split paragraph, set by split()
         self._para = None
 
@@ -3278,8 +3320,9 @@ class RaisedInitial(Flowable):
         # the first line is indented past the initial; the rest sets normally
         self.cap_w = stringWidth(self._cap, self.cap_font, self.cap_size)
         if self._part is None:
+            gap = stringWidth(' ', b.fontName, b.fontSize) if self._gap else 0
             st = ParagraphStyle('raised_body', parent=b,
-                                firstLineIndent=self.cap_w,
+                                firstLineIndent=self.cap_w + gap,
                                 spaceBefore=0, spaceAfter=0)
             self._para = _P(self._rest.lstrip(), st)
         else:
@@ -3313,11 +3356,13 @@ class RaisedInitial(Flowable):
 
     def draw(self):
         c = self.canv
-        self._para.drawOn(c, 0, 0)
         # ReportLab puts the first baseline one font-size below the paragraph top
         baseline = self._para.height - self.body.fontSize
+        # the initial first, so the page's text reads in order: drawn after
+        # the paragraph, copied text and a screen reader put it last (36.6)
         c.setFont(self.cap_font, self.cap_size)
         c.drawString(0, baseline, self._cap)
+        self._para.drawOn(c, 0, 0)
 
 
 # ---------------------------------------------------------------- doc template
@@ -3556,6 +3601,8 @@ class BookDoc(BaseDocTemplate):
             # are taken on the page after
             self._body_last = self.canv.getPageNumber()
         pos = getattr(flowable, '_ts_pos', None)
+        if pos is None:
+            pos = getattr(self, '_split_pos', None)
         if pos is not None:
             self._pos_hits.setdefault(pos, self.canv.getPageNumber())
         tag = getattr(flowable, '_ts_heading', None)
@@ -3701,7 +3748,14 @@ class BookDoc(BaseDocTemplate):
             for item in reversed(seq):
                 flowables.insert(0, item)
             return
-        BaseDocTemplate.handle_flowable(self, flowables)
+        # a split draws its first piece inside this call, a new flowable
+        # without the block's place: afterFlowable takes it from here, not
+        # the continuation's page (bug hunt 33.8)
+        self._split_pos = getattr(f, '_ts_pos', None)
+        try:
+            BaseDocTemplate.handle_flowable(self, flowables)
+        finally:
+            self._split_pos = None
         if flowables and flowables[0] is not f:
             _keep_pos(f, flowables[0])          # split: the rest goes on
 
@@ -3870,7 +3924,10 @@ def _styles(preset, fonts):
     subhead = ParagraphStyle('sub', parent=body,
                              fontName=disp or fonts.get('bold', fonts['regular']),
                              firstLineIndent=0, alignment=TA_CENTER,
-                             spaceBefore=b['leading'], spaceAfter=b['leading'] * 0.5)
+                             spaceBefore=b['leading'], spaceAfter=b['leading'] * 0.5,
+                             # kept with its text, as `###` is: alone at a page's
+                             # foot it was left behind (bug hunt 36.10)
+                             keepWithNext=1)
     # `#>` tagline under a chapter title: the byline's look
     chap_tagline = ParagraphStyle('ctag', parent=chap_byline)
     # `###` and `####` (#74 Phase 2): left-aligned by default, kept with the
@@ -3952,24 +4009,49 @@ def _plain(text):
 
 _SHY = '­'  # soft hyphen recognised by ReportLab as a valid line-break point
 
+# tags that part words (a line break, a table cell's edge, a superscript
+# number); any other tag - emphasis, a font, a zero-width marker - sits inside
+# the word it is typed in
+_HYPH_PARTING_TAG = re.compile(r'<(?:br|cell|super|sub)\b|</(?:super|sub)>')
+_HYPH_WORD_RE = re.compile(r'(?<!\w)[A-Za-z]{5,}(?!\w)')
+
+
 def _hyphenate_markup(text, dic):
     """Insert soft hyphens into text nodes of ReportLab XML markup.
 
-    Tags are left untouched; only runs of 5+ letter words in text nodes
-    are hyphenated (short words and numbers aren't worth breaking).
+    Tags are left untouched; only runs of 5+ letter words are hyphenated
+    (short words and numbers aren't worth breaking). A word is read whole
+    across the emphasis tags inside it: read a fragment at a time,
+    `re*arrangement*` was offered `rear-rangement`, a break the dictionary
+    excludes for the visible word (bug hunt 36.11).
     """
-    parts  = re.split(r'(<[^>]+>)', text)
-    result = []
-    for part in parts:
+    parts = re.split(r'(<[^>]+>)', text)
+    vis, where = [], []          # the visible text, and each char's (part, index)
+    for pi, part in enumerate(parts):
         if part.startswith('<'):
-            result.append(part)
-        else:
-            result.append(re.sub(
-                r'\b[A-Za-z]{5,}\b',
-                lambda m: dic.inserted(m.group(), hyphen=_SHY),
-                part,
-            ))
-    return ''.join(result)
+            if _HYPH_PARTING_TAG.match(part):
+                vis.append(' ')
+                where.append(None)
+            continue
+        for ci, ch in enumerate(part):
+            vis.append(ch)
+            where.append((pi, ci))
+    vis = ''.join(vis)
+    cuts = {}                    # part -> char indices a soft hyphen goes before
+    for m in _HYPH_WORD_RE.finditer(vis):
+        k = 0
+        for ch in dic.inserted(m.group(), hyphen=_SHY):
+            if ch == _SHY:
+                pi, ci = where[m.start() + k]
+                cuts.setdefault(pi, []).append(ci)
+            else:
+                k += 1
+    for pi, idx in cuts.items():
+        part = parts[pi]
+        for ci in sorted(idx, reverse=True):
+            part = part[:ci] + _SHY + part[ci:]
+        parts[pi] = part
+    return ''.join(parts)
 
 
 _SUP_DIGITS = {'0': '⁰', '1': '¹', '2': '²', '3': '³',
@@ -4028,7 +4110,8 @@ def _opening_para(text, st, preset, fonts, hyph=None):
     if style == 'raised_initial':
         cap, rest = _split_initial(plain)
         rest = _hyphenate_markup(rest, hyph) if hyph else rest
-        return [RaisedInitial(cap, tags + rest.lstrip(), st['first'], fonts['regular'])]
+        return [RaisedInitial(cap, tags + rest.lstrip(), st['first'], fonts['regular'],
+                              word_gap=rest[:1].isspace())]
     if style == 'smallcaps_leadin':
         words = plain.split(' ')
         n     = preset['chapter'].get('leadin_words', 4)
@@ -4077,7 +4160,10 @@ _NOTE_REF_RE = re.compile(
     + _MARKER_TAGS_RE.pattern)
 
 
-def _caps_keep_notes(markup):
+_LINK_TAG_RE = re.compile(r'<a\s[^>]*>|</a>')
+
+
+def _caps_keep_notes(markup, keep_links=False):
     """Markup as upper-case plain text, its note references kept as they are.
 
     A telegram body and a small-caps table header are set in capitals with
@@ -4086,12 +4172,16 @@ def _caps_keep_notes(markup):
     both lost. Index and anchor markers ride through the same way, or the
     entry vanished and a page reference linked to a destination never drawn.
     Entities are read back to characters first, so `&amp;` is not
-    upper-cased into `&AMP;`."""
+    upper-cased into `&AMP;`. With `keep_links` a link's tags stay too: a
+    small-caps table header lost its links, which the EPUB (small caps by
+    CSS) kept (bug hunt 36.12)."""
     import html as _html
     out, pos = [], 0
     def caps(t):
         return _ep_esc(_html.unescape(_EP_TAG_RE.sub('', t)).upper())
-    for m in _NOTE_REF_RE.finditer(markup):
+    keep = (re.compile(_NOTE_REF_RE.pattern + '|' + _LINK_TAG_RE.pattern)
+            if keep_links else _NOTE_REF_RE)
+    for m in keep.finditer(markup):
         out.append(caps(markup[pos:m.start()]))
         out.append(m.group(0))
         pos = m.end()
@@ -4442,6 +4532,41 @@ def _figure_size(path, box_w, max_h):
     return w, h
 
 
+# Below this many pixels per inch as printed, an interior picture is flagged:
+# it prints visibly soft. (Print wants 300; the cover checks flag "well under"
+# at two thirds of that.)
+FIGURE_SOFT_DPI = 200
+
+
+def _print_px(path):
+    """An image's pixel size the way up it prints, or None (header only)."""
+    try:
+        with PILImage.open(path) as im:
+            iw, ih = im.size
+            if _exif_orientation(im) in _EXIF_TURNED:
+                iw, ih = ih, iw
+            return iw, ih
+    except Exception:
+        return None
+
+
+def _note_figure_dpi(canv, path, label, w, h):
+    """Record the resolution a picture prints at (w x h pt on the page) on the
+    doc being built, the lowest for each picture: interior figures had no
+    resolution check, so a 300 px plate across a whole page passed Send to
+    print (bug hunt 35.11)."""
+    doc = getattr(canv, '_doctemplate', None)
+    res = getattr(doc, '_figure_dpi', None)
+    if res is None or not path or w <= 0 or h <= 0:
+        return
+    px = _print_px(path)
+    if not px:
+        return
+    dpi = int(round(min(px[0] / (w / 72.0), px[1] / (h / 72.0))))
+    if label not in res or dpi < res[label][0]:
+        res[label] = (dpi, px)
+
+
 class FigureImage(Flowable):
     """An illustration scaled into a box, aspect preserved, aligned in the column.
 
@@ -4472,6 +4597,7 @@ class FigureImage(Flowable):
                 from reportlab.lib.utils import ImageReader
                 c.drawImage(ImageReader(_sized(self.path, self._w, self._h)), x, 0,
                             width=self._w, height=self._h, mask='auto')
+                _note_figure_dpi(c, self.path, self.label, self._w, self._h)
                 return
             except Exception:
                 pass                              # fall through to the placeholder
@@ -4549,6 +4675,7 @@ class BleedPlate(Flowable):
                 ir = ImageReader(_sized(self.path, w, h))
                 c.drawImage(ir, bx + (bw - w) / 2, by + (bh - h) / 2,
                             width=w, height=h, mask='auto')
+                _note_figure_dpi(c, self.path, self.label, w, h)
                 drawn = True
             except Exception:
                 pass
@@ -5105,7 +5232,7 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
     # measurement and the render can't disagree
     def cell_text(text, is_head):
         if is_head and hstyle_name == 'smallcaps':
-            return _caps_keep_notes(text)
+            return _caps_keep_notes(text, keep_links=True)
         return text
 
     # each cell as runs of (text, face): a **bold** word in a body cell is
@@ -6125,6 +6252,23 @@ def _anchor_tag(name):
 
 
 _ANCHOR_DRAW_RE = re.compile(r'<onDraw name="_ts_anchor" label="([\w\-]+)"/>')
+_ANCHOR_PAIR_RE = re.compile(r'<a name="[\w\-]+"/><onDraw name="_ts_anchor" label="[\w\-]+"/>')
+
+
+def _anchors_after_word(markup):
+    """Each link target moved to the end of the word it stood in front of.
+    As that word's first fragment it was a callback, and ReportLab neither
+    hyphenates nor splits such a word: `{#sample}` before a word wider than
+    the column ran it past the trim (bug hunt 36.2, as 29.4 was for `_ts_pos`).
+    The destination still lands on the word's line."""
+    pos = 0
+    while True:
+        m = _ANCHOR_PAIR_RE.search(markup, pos)
+        if not m:
+            return markup
+        rest = markup[:m.start()] + markup[m.end():]
+        markup = _after_first_word(m.group(0), rest, m.start())
+        pos = markup.index(m.group(0), m.start()) + len(m.group(0))
 
 
 class AnchorMark(Flowable):
@@ -6193,7 +6337,7 @@ def _apply_page_refs(chapters, targets, refs, meta):
 
     def render(text, _ch):
         if '<anchor ' in text:
-            text = _MS_ANCHOR_TAG_RE.sub(plant, text)
+            text = _anchors_after_word(_MS_ANCHOR_TAG_RE.sub(plant, text))
         if links and '<a href="#' in text:
             text = _INBOOK_LINK_RE.sub(
                 lambda m: m.group(0) + (f' (page {number(m.group(1))})'
@@ -6218,12 +6362,13 @@ def _pos_tag(idx, bi):
 _WORD_SPACE = ' \t\r\n'      # where ReportLab breaks words (a no-break space doesn't)
 
 
-def _after_first_word(tag, markup):
+def _after_first_word(tag, markup, start=0):
     """`markup` with `tag` (a zero-width `<onDraw>`) at the end of its first
-    word. Put before it, the tag was the word's first fragment, and ReportLab
-    neither hyphenates nor splits a word that starts with a callback: a first
-    word wider than the measure ran past the trim (bug hunt 29.4)."""
-    i, n, seen = 0, len(markup), False
+    word (from `start`). Put before it, the tag was the word's first fragment,
+    and ReportLab neither hyphenates nor splits a word that starts with a
+    callback: a first word wider than the measure ran past the trim (bug hunt
+    29.4)."""
+    i, n, seen = start, len(markup), False
     while i < n:
         ch = markup[i]
         if ch == '<':
@@ -6744,7 +6889,7 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
             kind = block[0]
             val  = block[1]
             if bi in heading_names:              # a heading a link can land on
-                val = _anchor_tag(heading_names[bi]) + val
+                val = _anchors_after_word(_anchor_tag(heading_names[bi]) + val)
             if kind in ('subhead', 'section', 'subsection') or (
                     kind not in ('scene', 'doc_block') and opened):
                 # its page, for the ebook's page list (an opening paragraph's
@@ -7274,6 +7419,24 @@ def ensure_parchment():
     return path
 
 
+_UPRIGHT_CACHE = {}
+
+
+def _upright_cached(path):
+    """`_upright(path)`, kept for the file as it is now: a page background is
+    painted on every page, and a turned photo was decoded afresh for each."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return path
+    key = (path, st.st_mtime_ns, st.st_size)
+    if key not in _UPRIGHT_CACHE:
+        if len(_UPRIGHT_CACHE) >= 4:
+            _UPRIGHT_CACHE.clear()
+        _UPRIGHT_CACHE[key] = _upright(path)
+    return _UPRIGHT_CACHE[key]
+
+
 def paint_background(canv, bg, x, y, pw, ph):
     """A style's page background (`page_background`) over the rectangle
     (x, y, pw, ph): its colour, then its picture at its opacity, scaled to
@@ -7292,12 +7455,16 @@ def paint_background(canv, bg, x, y, pw, ph):
     if bg['path']:
         try:
             from reportlab.lib.utils import ImageReader
-            iw, ih = ImageReader(bg['path']).getSize()
+            # upright, and its transparency kept: a phone photo printed
+            # on its side and a PNG's clear pixels painted over the page
+            # colour (bug hunt 35.5)
+            ir = ImageReader(_upright_cached(bg['path']))
+            iw, ih = ir.getSize()
             s = max(pw / iw, ph / ih)
             w, h = iw * s, ih * s
             canv.setFillAlpha(bg['opacity'])
-            canv.drawImage(bg['path'], x + (pw - w) / 2, y + (ph - h) / 2,
-                           width=w, height=h, mask=None)
+            canv.drawImage(ir, x + (pw - w) / 2, y + (ph - h) / 2,
+                           width=w, height=h, mask='auto')
         except Exception:
             pass        # an unreadable picture: the page colour alone
     canv.restoreState()
@@ -7549,7 +7716,7 @@ def _resolve_inbook_links(chapters):
         # under the title (bug hunt 30.2, 31.1)
         for key in ('byline', 'tagline'):
             if isinstance(ch.get(key), str) and '](#' in ch[key]:
-                ch[key] = _MS_LINK_RE.sub(raw_fix, ch[key])
+                ch[key] = _ms_link_sub(raw_fix, ch[key])
         if ch.get('notes'):
             ch['notes'] = [dict(n, text=_unlink_dead(n.get('text') or '', known, dead))
                            for n in ch['notes']]
@@ -7561,7 +7728,7 @@ def _resolve_inbook_links(chapters):
             # only the attributes drawn as Markdown: a poem's title (or a
             # picture's src) prints as typed, and `[Draft](#x)` there is text
             md = _MD_ATTRS - ({'title'} if attrs.get('_type') == 'poem' else set())
-            new = {k: (_MS_LINK_RE.sub(raw_fix, v)
+            new = {k: (_ms_link_sub(raw_fix, v)
                        if k in md and isinstance(v, str) and '](#' in v else v)
                    for k, v in attrs.items()}
             if new != attrs:
@@ -7773,6 +7940,8 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
             doc._screen = preset['_screen']
         if screen or bleed_on:
             doc._background = page_background(preset)
+        if not screen:
+            doc._figure_dpi = {}            # filled as the figures are drawn (35.11)
         return doc
 
     # page references (#74 Phase 5b): what the last pass found, for the next
@@ -7980,6 +8149,10 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         # figures asking for the paper's edge in a print book without bleed,
         # set inside the margins instead
         'bleed_wanted':   [] if (bleed_on or screen) else bleed_figures(manuscript),
+        # interior pictures printing soft: [(src, dpi, (w, h) px)], lowest first
+        'figures_soft':   sorted(((k, v[0], v[1]) for k, v in
+                                  (getattr(final_doc, '_figure_dpi', None) or {}).items()
+                                  if v[0] < FIGURE_SOFT_DPI), key=lambda r: r[1]),
         # designed pages (#74 Phase 6b): ones placed that the book has no
         # design for, and, in a print book without bleed, the ones placed
         # (each printed to the trim, so a cut that wanders shows white)

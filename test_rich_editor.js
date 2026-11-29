@@ -455,6 +455,39 @@ f.onload = function () {
     loadMd('# Salt \\| Ash | Ana Vale\n\nText.\n');
     return q('.wb-chapter').textContent + ' / ' + q('.wb-chapter').dataset.byline + ' / ' + getMd();
   });
+  // ---- bug hunt round 8, section 33: regressions from 1.16.1-1.16.2
+  run('bh33-title-end-pipe', function () {
+    // a title ending in a literal pipe keeps it, written back escaped
+    loadMd('# Salt \\| | Ada Vale\n\nText.\n');
+    return q('.wb-chapter').textContent + ' / ' + q('.wb-chapter').dataset.byline + ' / ' + getMd();
+  });
+  run('bh33-unmatched-bracket', function () {
+    // an unmatched `[` is no link label: the byline is still the byline
+    loadMd('# Salt [Draft | Ada Vale\n\nText.\n');
+    return q('.wb-chapter').textContent + ' / ' + q('.wb-chapter').dataset.byline;
+  });
+  run('bh33-span-sentinel', function () {
+    // the emphasis parser's own sentinel, typed as text, stays text
+    loadMd('# One\n\na 0 b *c 0* **d**\n');
+    return JSON.stringify(getMd());
+  });
+  run('bh36-nested-in-link', function () {
+    // nested emphasis inside a link survives a save
+    var md = '[*before **bold** after*](https://example.test) and *a* [*b **c** d*](#x)\n';
+    return w.DocModel.toMarkdown(w.DocModel.fromMarkdown(md));
+  });
+  run('bh36-label-bracket', function () {
+    // a link whose words hold brackets is written with `\]`, and reads back
+    var md = w.DocModel.toMarkdown([{ type: 'para', runs: [
+      { text: 'Map [draft]', bold: false, italic: false, link: 'https://example.test/map' }] }]);
+    var back = w.DocModel.fromMarkdown(md)[0].runs;
+    return md + ' / ' + back.length + ' ' + back[0].text + ' ' + back[0].link;
+  });
+  run('bh36-intraword-underscore', function () {
+    // underscores inside a word are no emphasis
+    var runs = w.DocModel._parseInline('Use first_name and last_name, _this_ one.');
+    return runs.map(function (r) { return (r.italic ? 'i:' : '') + r.text; }).join('|');
+  });
   run('bh22-wrap-legacy-blank', function () {
     return w.DocModel.wrapUnfenced('___\n\n> ## Ash Drake\n> *Large dragon*\n> - **AC** 15\n\nAfter.\n');
   });

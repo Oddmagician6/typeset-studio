@@ -134,7 +134,10 @@ def exc_words(exc):
     with its file inside the data folder - its str() carried the absolute path
     (bug hunt 32.11). The log keeps the full traceback."""
     if isinstance(exc, OSError):
-        where = f' ({data_path(exc.filename)})' if getattr(exc, 'filename', None) else ''
+        # a rename's blocked file is its destination (filename2), not the
+        # temporary source (bug hunt 33.12)
+        name = getattr(exc, 'filename2', None) or getattr(exc, 'filename', None)
+        where = f' ({data_path(name)})' if name else ''
         return os_problem(exc) + where
     return str(exc)
 
@@ -820,11 +823,18 @@ def _deleted_defaults(name):
     return {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
 
 
-def _set_deleted_defaults(name, ids):
+def _forget_restored_defaults(name):
+    """After "Restore defaults": forget the deletions of the ones that are
+    back, read inside the lock. The whole list was cleared, and a bundled
+    one deleted in another tab while the restore ran came back at the next
+    start (bug hunt 34.13)."""
+    folder = _data_folder(name)
     with settings_change() as settings:
         got = settings.get('deleted_defaults')
         got = got if isinstance(got, dict) else {}
-        got[name] = sorted(ids)
+        ids = got.get(name) if isinstance(got.get(name), list) else []
+        got[name] = sorted(i for i in ids if isinstance(i, str)
+                           and not os.path.exists(os.path.join(folder, i + '.json')))
         settings['deleted_defaults'] = got
 
 
@@ -1073,6 +1083,17 @@ def _sweep_stale(now=None):
                         os.remove(final)
     except OSError:
         pass
+    # a font or figure upload cut off while it was checked (_library_store)
+    for folder in (FONT_DIR, FIGURE_DIR):
+        staging = os.path.join(folder, '.upload')
+        try:
+            for fn in os.listdir(staging):
+                path = os.path.join(staging, fn)
+                with contextlib.suppress(OSError):
+                    if now - os.path.getmtime(path) > PACKAGE_KEEP_HOURS * 3600:
+                        os.remove(path)
+        except OSError:
+            pass
 
 
 _sweep_stale()
@@ -1494,6 +1515,17 @@ def _preflight(build_result, preset, page_count, paper=None, binding=None, retai
                        'were set inside the margins, because this book has no bleed. '
                        'To print them to the edge of the paper, tick "Pages print to the '
                        'edge (bleed)" on the book\'s page')})
+    soft = build_result.get('figures_soft') or []
+    if soft:
+        shown = ', '.join(f'{src} ({px[0]}×{px[1]} px, {dpi} dpi)'
+                          for src, dpi, px in soft[:3])
+        more = len(soft) - 3
+        checks.append({
+            'label': 'Figure resolution', 'ok': False,
+            'detail': (f'{len(soft)} picture(s) print well under the 300 dpi print wants, '
+                       f'so they will print soft: {shown}'
+                       + (f' (+{more} more)' if more > 0 else '') +
+                       ' — use a larger file, or place it smaller')})
     # designed pages (#74 Phase 6b)
     for name, what, names in build_result.get('pages_incomplete') or []:
         what = what.replace('off the cover', 'off the page')
@@ -1648,6 +1680,13 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
             checks += fixed_epub.notes(ms, meta, preset)
         except Exception:
             logging.exception('page-by-page ebook notes failed')
+    if ms is not None and meta is not None:
+        # a placed design whose picture or font has gone renders without it,
+        # yet as a whole picture - the file alone reads as complete (35.10)
+        for name, what, names in engine.pages_incomplete(ms, meta):
+            checks.append({'label': 'Designed pages', 'ok': False,
+                           'detail': f'“{name}”: {what.replace("off the cover", "off the page")}: '
+                                     f'{", ".join(names[:5])}'})
     if meta is not None and meta.get('cover_mode') == 'designed'             and not meta.get('cover_template_data'):
         # the EPUB's own checks only see a cover it declares: one left off
         # because its template was deleted read as all clear
@@ -2005,6 +2044,20 @@ def save_cover_template(cid, data):
     _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
+# Picking a free id and saving under it are one step: two new styles (or
+# templates) of one name saved at once both picked the same free id and the
+# second save replaced the first (bug hunt 34.10)
+_NEW_ID_LOCK = threading.RLock()
+
+
+def save_new_cover_template(base, data):
+    """Save a new cover template under a free id made from `base`; return it."""
+    with _NEW_ID_LOCK:
+        cid = unique_cover_id(base)
+        save_cover_template(cid, data)
+    return cid
+
+
 def unique_cover_id(base):
     cid, n = base, 2
     # a deleted bundled template's id stays reserved: a new one under it would
@@ -2092,6 +2145,14 @@ def save_preset(pid, data):
     path = os.path.join(PRESET_DIR, secure_filename(pid) + '.json')
     # all at once, as books are: an interrupted plain write left an empty file
     _atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def save_new_preset(base, data):
+    """Save a new style under a free id made from `base`; return it."""
+    with _NEW_ID_LOCK:
+        pid = unique_id(base)
+        save_preset(pid, data)
+    return pid
 
 
 def unique_id(base):
@@ -3149,15 +3210,15 @@ def save(pid=None):
         # are kept - the newer save stays, these settings become a copy
         name = data['name']
         data['name'] = f'{name} (edited elsewhere)'
-        new_id = unique_id(slugify(data['name']))
-        save_preset(new_id, data)
+        save_new_preset(slugify(data['name']), data)
         flash(f'\u201c{name}\u201d was saved from somewhere else after this page opened, '
               f'so that newer version is kept and these settings were saved as '
               f'\u201c{data["name"]}\u201d.')
         return redirect(url_for('index'))
     if pid is None:
-        pid = unique_id(slugify(data['name']))
-    save_preset(pid, data)
+        save_new_preset(slugify(data['name']), data)
+    else:
+        save_preset(pid, data)
     flash(f'Saved \u201c{data["name"]}\u201d.')
     return redirect(url_for('index'))
 
@@ -3166,8 +3227,7 @@ def save(pid=None):
 def clone(pid):
     data = load_preset(pid)
     data['name'] = data.get('name', 'Style') + ' (copy)'
-    new_id = unique_id(slugify(data['name']))
-    save_preset(new_id, data)
+    new_id = save_new_preset(slugify(data['name']), data)
     flash('Created a copy you can rename and tweak.')
     return redirect(url_for('editor', pid=new_id))
 
@@ -3287,8 +3347,7 @@ def make_large_print(preset):
 def large_print(pid):
     data = load_preset(pid)
     lp = make_large_print(data)
-    new_id = unique_id(slugify(lp['name']))
-    save_preset(new_id, lp)
+    new_id = save_new_preset(slugify(lp['name']), lp)
     flash(f'Created “{lp["name"]}” — {lp["body"]["size"]:g}pt on a '
           f'{lp["trim"]["w"]:g}×{lp["trim"]["h"]:g}" page. Tweak it like any style.')
     return redirect(url_for('editor', pid=new_id))
@@ -3332,7 +3391,7 @@ def restore_defaults(name):
         _atomic_write_bytes(os.path.join(_data_folder(name), ident + '.json'),
                             open(resource_path(name, ident + '.json'), 'rb').read())
         back.append(label)
-    _set_deleted_defaults(name, set())
+    _forget_restored_defaults(name)
     what = 'style' if name == 'presets' else 'cover template'
     flash(f'Restored {len(back)} {what}{"s" if len(back) != 1 else ""}: '
           + ', '.join(f'“{b}”' for b in back) + '.' if back else f'No {what}s were missing.')
@@ -3376,8 +3435,9 @@ def cover_editor(cid):
 def cover_save(cid=None):
     data = parse_cover_form(request.form)
     if cid is None:
-        cid = unique_cover_id(slugify(data['name']))
-    save_cover_template(cid, data)
+        save_new_cover_template(slugify(data['name']), data)
+    else:
+        save_cover_template(cid, data)
     flash(f'Saved “{data["name"]}”.')
     return redirect(url_for('covers'))
 
@@ -3388,8 +3448,7 @@ def cover_clone(cid):
     if data is None:
         abort(404)
     data['name'] = data.get('name', 'Cover') + ' (copy)'
-    new_id = unique_cover_id(slugify(data['name']))
-    save_cover_template(new_id, data)
+    new_id = save_new_cover_template(slugify(data['name']), data)
     flash('Created a copy you can rename and tweak.')
     return redirect(url_for('cover_editor', cid=new_id))
 
@@ -3819,10 +3878,7 @@ def cover_asset_upload():
     with os.fdopen(fd, 'wb') as out:
         f.save(out)
     try:                                             # reject anything Pillow can't read
-        from PIL import Image
-        with Image.open(dest) as im:
-            fmt = im.format
-            im.verify()
+        fmt = engine.decode_image(dest)              # all of it, not just the header (35.8)
         if fmt != _EXT_FORMAT.get(ext):              # a BMP named .png (bug hunt 32.10)
             raise ValueError(fmt)
     except Exception:
@@ -4688,6 +4744,9 @@ def _plan_write_locked(pid, proj, rev, build, still_mine):
                                  'the plan was being saved. The plan has been brought up to '
                                  'date: try that again.',
                            data=_plan_data(pid, load_project(pid))), 409
+        # the plan as it was is kept: a new book has no History yet, and the
+        # first entry already had the change in it (bug hunt 34.12)
+        snapshot_manuscript(pid, current, reason='plan', force=True)
         _store_manuscript(pid, proj, text)
     return jsonify(_plan_data(pid, proj, text))
 
@@ -4796,7 +4855,8 @@ def page_plan_thumb(pid, name):
     if d is None:
         abort(404)
     trim = _page_trim(proj)
-    key = hashlib.sha1(json.dumps([d.get('elements'), wrap_design.is_spread(d), trim],
+    key = hashlib.sha1(json.dumps([d.get('elements'), wrap_design.is_spread(d), trim,
+                                   wrap_design.asset_stamp(d)],
                                   sort_keys=True, default=str).encode('utf-8')).hexdigest()[:12]
     folder = os.path.join(OUT_DIR, PLAN_THUMBS)
     os.makedirs(folder, exist_ok=True)
@@ -5086,7 +5146,18 @@ def _library_store(up, fn, folder, check):
     """
     os.makedirs(folder, exist_ok=True)
     stem, ext = os.path.splitext(fn)
-    fd, tmp = tempfile.mkstemp(dir=folder, suffix='.upload' + ext)
+    # staged in a folder of its own (same drive, so the move is one step): a
+    # staging file in the library ended in .ttf/.png, and a picker opened
+    # meanwhile listed it, gone again once the upload was in (bug hunt 34.14)
+    staging = os.path.join(folder, '.upload')
+    for attempt in range(3):
+        os.makedirs(staging, exist_ok=True)
+        try:
+            fd, tmp = tempfile.mkstemp(dir=staging, suffix=ext)
+            break
+        except FileNotFoundError:   # emptied and removed by another upload just then
+            if attempt == 2:
+                raise
     os.close(fd)
     try:
         up.save(tmp)
@@ -5112,13 +5183,25 @@ def _library_store(up, fn, folder, check):
                     os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
                 except FileExistsError:
                     continue
-                os.replace(tmp, path)
+                try:
+                    os.replace(tmp, path)
+                except BaseException:
+                    # the empty file holding the name is no picture or font
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    raise
                 return cand, ('' if n == 1 else
                               f'a different {fn} is already in the library, so this one is {cand}')
             n += 1
     finally:
         try:
             os.remove(tmp)
+        except OSError:
+            pass
+        try:
+            os.rmdir(staging)       # only when empty: another upload may be in it
         except OSError:
             pass
 
@@ -5140,7 +5223,9 @@ def _in_library(name, names):
 
 
 def _named(path_or_name, fn):
-    return os.path.basename(str(path_or_name or '')).lower() == fn.lower()
+    # trimmed as the renderer trims it: `src=" map.png "` prints map.png
+    # and must count as using it (bug hunt 35.2)
+    return os.path.basename(str(path_or_name or '').strip()).lower() == fn.lower()
 
 
 def _with_damaged(items, kind):
@@ -5311,10 +5396,7 @@ def list_figures():
 def _figure_problem(path):
     """Why a file can't be a figure, or None. It must actually be an image."""
     try:
-        from PIL import Image
-        with Image.open(path) as im:
-            fmt = im.format
-            im.verify()
+        fmt = engine.decode_image(path)      # not verify(): a cut-short JPEG passed it (35.8)
     except Exception as exc:
         if type(exc).__name__ == 'DecompressionBombError':
             return 'too many pixels to print - save it smaller, at 300 dpi for its printed size'
@@ -6194,16 +6276,30 @@ def _num(form, key, current, lo, hi):
     return min(max(v, lo), hi)
 
 
-def _replace_file(pid, data, name, old, stale):
-    """Write an upload into the book's folder; the file it replaces goes on
-    `stale`, to be dropped by `_drop_files` once the book is saved pointing at
-    the new one (dropped first, a failed save left the book naming a file that
-    was gone)."""
+def _replace_file(pid, data, name, old, stale, fresh, avoid=()):
+    """Write an upload into the book's folder and return the name it took; the
+    file it replaces goes on `stale`, to be dropped by `_drop_files` once the
+    book is saved pointing at the new one (dropped first, a failed save left
+    the book naming a file that was gone), and the new one on `fresh`, dropped
+    if the save fails.
+
+    A name the book points at now (`old`, or `avoid`: the record as it is
+    under the lock) is never written over: a PNG replacing a PNG overwrote the
+    saved cover before the book was saved, and a failed save left the old art
+    gone and the new one in its place (bug hunt 34.2). Such an upload takes
+    the other of two spellings, `<name>` and `<stem>.1<ext>` - no slug has a
+    dot, so it is no other book's file."""
+    taken = {os.path.normcase(n) for n in (old, *avoid) if n}
+    if os.path.normcase(name) in taken:
+        stem, ext = os.path.splitext(name)
+        name = stem + '.1' + ext
     _atomic_write_bytes(os.path.join(PROJECT_MS_DIR, name), data)
+    fresh.append(name)
     # `B.DOCX` and `b.docx` are one file on Windows: dropping the old spelling
     # deleted the upload that had just replaced it
     if old and os.path.normcase(old) != os.path.normcase(name):
         stale.append(old)
+    return name
 
 
 def _drop_files(names):
@@ -6215,6 +6311,33 @@ def _drop_files(names):
                 os.remove(old_path)
             except OSError:
                 pass
+
+
+def _plain_setting(v):
+    return v is None or isinstance(v, (str, int, float, bool))
+
+
+def _opened_values(raw):
+    """The book's plain settings as the Book settings page was opened with
+    them (its hidden `opened` field); {} when missing or unreadable."""
+    try:
+        got = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    if not isinstance(got, dict):
+        return {}
+    return {k: v for k, v in got.items() if isinstance(k, str) and _plain_setting(v)}
+
+
+def _drop_unclaimed(pid, names):
+    """Drop files a failed save wrote, unless the book now points at one."""
+    with _PROJECT_LOCK:
+        try:
+            now = load_project(pid)
+        except Exception:
+            return
+        keep = {os.path.normcase(n) for n in _book_files(now)}
+        _drop_files([n for n in names if os.path.normcase(n) not in keep])
 
 
 EDIT_CHOICES = {
@@ -6234,9 +6357,16 @@ def project_edit(pid):
 
     if request.method == 'POST':
         form = request.form
+        # The settings as the page showed them, not as the book is now: a field
+        # left alone in a tab opened earlier is no change, and saving it as one
+        # put back the old value - the cover switched to None again after
+        # another tab had chosen a wrap (bug hunt 34.4)
+        before.update(_opened_values(form.get('opened', '')))
         problems = []          # uploads refused; the rest of the form still saves
         stale = []             # replaced files, dropped once the book is saved
         took = set()           # file keys this request replaced (maybe under the same name)
+        fresh = []             # files this request wrote, dropped if the book isn't saved
+        saved = False
 
         # A manuscript upload is snapshotted, written and committed under the
         # manuscript lock: an editor save landing meanwhile (a Word book's
@@ -6244,6 +6374,10 @@ def project_edit(pid):
         # History - the snapshot read the stale record's file, gone by then -
         # nor kept on disk, dropped as the stale file
         with contextlib.ExitStack() as held:
+            # the uploads of a save that failed are nobody's (registered first,
+            # so it runs last, after the locks are let go - _drop_files keeps
+            # whatever a book saved meanwhile points at)
+            held.callback(lambda: saved or _drop_unclaimed(pid, fresh))
             # Optional manuscript replacement
             up = request.files.get('manuscript')
             if up and up.filename:
@@ -6282,8 +6416,9 @@ def project_edit(pid):
                     snapshot_manuscript(pid, _project_manuscript_text(load_project(pid),
                                                                       report_import=False),
                                         reason='replaced', force=True)
-                    _replace_file(pid, data, pid + ext, proj.get('manuscript_file', ''), stale)
-                    proj['manuscript_file'] = pid + ext
+                    proj['manuscript_file'] = _replace_file(
+                        pid, data, pid + ext, proj.get('manuscript_file', ''), stale, fresh,
+                        avoid=(load_project(pid).get('manuscript_file'),))
                     proj['manuscript_type'] = 'file'
                     took |= {'manuscript_file', 'manuscript_type'}
 
@@ -6313,8 +6448,8 @@ def project_edit(pid):
                 # just made current, and the book was left with no cover
                 # (bug hunt 32.3)
                 held.enter_context(_PROJECT_LOCK)
-                _replace_file(pid, data, pid + suffix + ext, proj.get(key, ''), stale)
-                proj[key] = pid + suffix + ext
+                proj[key] = _replace_file(pid, data, pid + suffix + ext, proj.get(key, ''),
+                                          stale, fresh, avoid=(load_project(pid).get(key),))
                 took.add(key)
             back = request.files.get('print_back_image')
             if 'print_back_clear' in form and not (back and back.filename) \
@@ -6407,6 +6542,7 @@ def project_edit(pid):
                 keep = {os.path.normcase(now.get(k) or '')
                         for k in ('manuscript_file', 'cover_file', 'print_back_file')}
                 _drop_files([f for f in stale if os.path.normcase(f) not in keep])
+                saved = True
         if problems:
             for msg in problems:
                 flash(msg)
@@ -6421,7 +6557,9 @@ def project_edit(pid):
         return redirect(url_for('projects'))
 
     return render_template('project_edit.html', pid=pid, proj=proj, presets=presets,
-                           wrap_retailers=WRAP_RETAILERS, papers=_PAPER)
+                           wrap_retailers=WRAP_RETAILERS, papers=_PAPER,
+                           opened=json.dumps({k: v for k, v in proj.items()
+                                              if _plain_setting(v)}, ensure_ascii=False))
 
 
 # ---------------------------------------------------------- manuscript editor
@@ -6728,13 +6866,39 @@ def _store_manuscript(pid, proj, text):
     """Write a book's manuscript as its own Markdown file (an imported Word
     file or the sample becomes one), keep a History snapshot, save the book."""
     new_file = secure_filename(pid) + '.md'
-    _atomic_write_text(os.path.join(PROJECT_MS_DIR, new_file), text)
-    snapshot_manuscript(pid, text)
+    path = os.path.join(PROJECT_MS_DIR, new_file)
+    # History first, then the text, then the book: written first, a failed
+    # History or book write left the manuscript placing a page (+ Page, a
+    # rename) whose design was never saved (bug hunt 34.3). A failed book
+    # write puts the manuscript back as it was.
+    stamp = snapshot_manuscript(pid, text)
+    try:
+        with open(path, 'rb') as f:
+            was = f.read()
+    except FileNotFoundError:
+        was = None
+    _atomic_write_text(path, text)
     old = proj.get('manuscript_file', '')
     proj['manuscript_file'] = new_file
     proj['manuscript_type'] = 'markdown'
     proj['updated'] = datetime.now().isoformat(timespec='seconds')
-    save_project_file(pid, proj)
+    try:
+        save_project_file(pid, proj)
+    except BaseException:
+        proj['manuscript_file'] = old
+        try:
+            if was is None:
+                os.remove(path)
+            else:
+                _atomic_write_bytes(path, was)
+            if stamp:           # a version that was never the book's
+                for s in list_snapshots(pid):
+                    if s['stamp'] == stamp:
+                        os.remove(os.path.join(_history_folder(pid),
+                                               f'{stamp}-{s["reason"]}.md'))
+        except OSError:
+            pass
+        raise
     if old and old != new_file:          # only once the book points at the new one
         _drop_files([old])
 
