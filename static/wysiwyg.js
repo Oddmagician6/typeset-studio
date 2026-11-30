@@ -154,6 +154,17 @@
     head.appendChild(btn);
   }
 
+  // A list shows the markers it prints: numbered for any `type` the engine
+  // reads as numbered (`number`, `numbered`, ...), counting from `start=`
+  // (bug hunt 38.13)
+  function listLook(el, body, attrs) {
+    var numbered = /^num/.test(String(attrs.type || '').trim().toLowerCase());
+    el.classList.toggle('wb-list-num', numbered);
+    var start = parseInt(String(attrs.start == null ? '1' : attrs.start).trim(), 10);
+    if (!/^[+-]?\d+$/.test(String(attrs.start == null ? '1' : attrs.start).trim())) start = 1;
+    body.style.counterReset = numbered ? 'li ' + (start - 1) : '';
+  }
+
   function makeVerse(runs) {
     var v = document.createElement('div');
     v.className = 'wb-verse';
@@ -311,6 +322,7 @@
         appendInline(p, kid.runs);
         body.appendChild(p);
       });
+      if (b.block_type === 'list') listLook(el, body, b.attrs || {});
       el.appendChild(body);
     } else {
       el = document.createElement('p');
@@ -569,6 +581,12 @@
           }
           if (child.dataset && child.dataset.block === 'scene') { flush(); blocks.push({ scene: true }); return; }
           if (isForeignEl(child)) return;
+          // a table's cells keep their columns: `|` is the row's cell break
+          // (bug hunt 38.3; run together, a pasted row was one cell)
+          if ((child.tagName === 'TD' || child.tagName === 'TH')
+              && child.previousElementSibling
+              && /^T[DH]$/.test(child.previousElementSibling.tagName))
+            cur.push({ text: ' | ', bold: false, italic: false, link: '' });
           var block = PASTE_BLOCK_RE.test(child.tagName);
           if (block) flush();
           var href = link;

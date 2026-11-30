@@ -23,6 +23,7 @@ import bookindex as _bookindex
 import ornaments as _orn
 
 from manuscript import page_map_key as _ms_page_map_key
+from manuscript import table_header_rows as _ms_table_header_rows
 from manuscript import (book_anchors as _ms_book_anchors, LINK_RE as _LINK_RE,
                         chapter_numbers as _ms_numbers,
                         map_block_texts as _ms_map_texts,
@@ -939,6 +940,20 @@ def _render_pages(chapters, meta, preset, tmpdir):
 _TABLE_RULES = ('all', 'horizontal', 'header', 'none')
 
 
+def _table_shares(raw, cols):
+    """`widths="3,1,1"` as fractions of the table, one per column (a short
+    list repeats its last entry, as in the PDF), or None."""
+    raw = (raw or '').strip()
+    try:
+        shares = [max(0.0, float(v)) for v in re.split(r'[,\s]+', raw) if v]
+    except ValueError:
+        return None
+    if not shares or sum(shares) <= 0:
+        return None
+    shares = (shares + [shares[-1]] * cols)[:cols]
+    return [s / sum(shares) for s in shares]
+
+
 def _table_html(rows_paras, attrs, tm=None):
     """A `~~~ table` block as a real `<table>`.
 
@@ -950,21 +965,22 @@ def _table_html(rows_paras, attrs, tm=None):
     """
     tm = tm or {}
     rows = [text.split(_MS_CELL) for _, text in rows_paras if text is not None]
-    rows = [r for r in rows if any(c.strip() for c in r)]
-    if not rows:
+    rows = [r for r in rows if len(r) > 1 or any(c.strip() for c in r)]
+    if not any(c.strip() for r in rows for c in r):
         return []
     cols = max(len(r) for r in rows)
     rows = [r + [''] * (cols - len(r)) for r in rows]
 
-    header = str(attrs.get('header', 'yes')).strip().lower() not in ('no', 'false', '0')
-    header = header and len(rows) > 1
+    nhead = _ms_table_header_rows(attrs, len(rows))
+    header = nhead > 0
     aligns = [a.strip().lower() for a in (attrs.get('align', '') or '').split(',') if a.strip()]
     aligns = ((aligns + [aligns[-1]] * cols)[:cols] if aligns else ['left'] * cols)
 
     def cell(tag, text, col):
         style = (f' style="text-align:{aligns[col]}"'
                  if aligns[col] in ('right', 'center') else '')
-        return f'      <{tag}{style}>{_markup_to_html(text)}</{tag}>'
+        # an empty cell still holds its row open (a blank row is deliberate)
+        return f'      <{tag}{style}>{_markup_to_html(text) or "&#160;"}</{tag}>'
 
     rules = tm.get('rules', 'header')
     if rules not in _TABLE_RULES:
@@ -976,14 +992,20 @@ def _table_html(rows_paras, attrs, tm=None):
     caption = (attrs.get('caption', '') or '').strip()
     if caption:
         out.append(f'    <caption>{_md_emph_to_html(caption)}</caption>')
+    shares = _table_shares(attrs.get('widths', ''), cols)
+    if shares:
+        out.append('    <colgroup>')
+        out += [f'      <col style="width:{s * 100:.1f}%"/>' for s in shares]
+        out.append('    </colgroup>')
     body = rows
     if header:
         out.append('    <thead>')
-        out.append('    <tr>')
-        out += [cell('th', t, c) for c, t in enumerate(rows[0])]
-        out.append('    </tr>')
+        for head in rows[:nhead]:
+            out.append('    <tr>')
+            out += [cell('th', t, c) for c, t in enumerate(head)]
+            out.append('    </tr>')
         out.append('    </thead>')
-        body = rows[1:]
+        body = rows[nhead:]
     out.append('    <tbody>')
     for row in body:
         out.append('    <tr>')

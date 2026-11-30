@@ -425,7 +425,7 @@ One row per line; cells are separated by `|`. Spacing around the pipes is up to 
 line them up in the source if it helps you read it, or don't.
 
 The **first row is the header**: it is set apart and it repeats at the top of every
-page a long table runs onto. Write `header="no"` if the table has no header row.
+page a long table runs onto. Write `header="no"` if the table has no header row, or `header="2"` for a two-row header.
 
 Optional attributes:
 

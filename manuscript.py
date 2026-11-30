@@ -1611,6 +1611,54 @@ def _numbering_formats(doc):
     return out
 
 
+def table_header_rows(attrs, nrows):
+    """How many of a table's first rows are its header: `header="no"` none,
+    `header="2"` two (Word marks several as repeating), anything else one. Never
+    every row: a table that is all header has nothing to head."""
+    raw = str((attrs or {}).get('header', 'yes')).strip().lower()
+    if raw in ('no', 'false', '0', 'none'):
+        return 0
+    n = int(raw) if raw.isdigit() else 1
+    return max(0, min(n, nrows - 1))
+
+
+def _numbering_starts(doc):
+    """{(numId, level): first number} where a list doesn't start at 1: the
+    level's `w:start`, or the list's own `w:startOverride` (Word's Set
+    Numbering Value) over it."""
+    from docx.oxml.ns import qn
+    try:
+        root = doc.part.numbering_part.element
+    except Exception:
+        return {}
+
+    def val(el):
+        try:
+            return int(el.get(qn('w:val')))
+        except (TypeError, ValueError, AttributeError):
+            return None
+    abstract = {}
+    for an in root.findall(qn('w:abstractNum')):
+        lv = {}
+        for lvl in an.findall(qn('w:lvl')):
+            start = val(lvl.find(qn('w:start')))
+            if start is not None:
+                lv[int(lvl.get(qn('w:ilvl')) or 0)] = start
+        abstract[an.get(qn('w:abstractNumId'))] = lv
+    out = {}
+    for num in root.findall(qn('w:num')):
+        ref = num.find(qn('w:abstractNumId'))
+        lv = dict(abstract.get(ref.get(qn('w:val')) if ref is not None else None, {}))
+        for ov in num.findall(qn('w:lvlOverride')):
+            start = val(ov.find(qn('w:startOverride')))
+            if start is not None:
+                lv[int(ov.get(qn('w:ilvl')) or 0)] = start
+        for level, start in lv.items():
+            if start != 1:
+                out[(num.get(qn('w:numId')), level)] = start
+    return out
+
+
 def _note_ref(ref, notes, report):
     """A `[^label]` marker for one Word note, registering its text for output.
 
@@ -1806,13 +1854,31 @@ def _table_md(tbl, report, notes=None, stem=''):
     A pipe inside a cell would read as a column break, so it becomes a slash —
     the one substitution made here, and vanishingly rare in a Word table.
     """
-    rows, figs = [], []
+    from docx.oxml.ns import qn
+    rows, figs, marked, cell_rows = [], [], 0, []
     for row in tbl.rows:
         cells = _row_cells(row, report, notes, stem, figs)
-        if any(cells):
+        # an empty row between groups is kept when it has columns to hold it
+        # open; a one-column blank row is only a gap (bug hunt 38.10)
+        if any(cells) or len(cells) > 1:
+            # Word's "Repeat as header row" marks the leading header rows
+            try:
+                tr_pr = row._tr.trPr
+                head = (tr_pr is not None and tr_pr.find(qn('w:tblHeader')) is not None
+                        and tr_pr.find(qn('w:tblHeader')).get(qn('w:val'), 'true')
+                        not in ('0', 'false', 'off'))
+            except Exception:
+                head = False
+            if head and marked == len(rows):
+                marked += 1
             # a row starting `~~~` would close the table and open a block
             # that swallowed what followed
             rows.append(_guard(' | '.join(cells)))
+            cell_rows.append(cells)
+    while rows and not any(cell_rows[-1]):
+        rows.pop(); cell_rows.pop()           # trailing blank rows are nothing
+    while rows and not any(cell_rows[0]):
+        rows.pop(0); cell_rows.pop(0); marked = max(0, marked - 1)
     after = []
     for fn, alt in figs:
         report['figures'] += 1
@@ -1821,10 +1887,15 @@ def _table_md(tbl, report, notes=None, stem=''):
     if not rows:
         return after
     report['tables'] += 1
-    # Word marks a header row in tblHeader; absent that, assume the first row is
-    # one only when every cell in it is non-empty and the table has body rows
-    header = len(rows) > 1 and all(c.strip() for c in rows[0].split('|'))
-    fence = '~~~ table' + ('' if header else ' header="no"')
+    # Word marks header rows in tblHeader (bug hunt 38.7); absent that, assume
+    # the first row is one only when every cell in it is non-empty and the
+    # table has body rows
+    marked = min(marked, len(rows) - 1)
+    if marked:
+        fence = '~~~ table' + (f' header="{marked}"' if marked > 1 else '')
+    else:
+        header = len(rows) > 1 and all(c.strip() for c in cell_rows[0])
+        fence = '~~~ table' + ('' if header else ' header="no"')
     return ['', fence] + rows + ['~~~', ''] + after
 
 
@@ -1963,7 +2034,7 @@ def _import_docx(path, report, stem):
         nonlocal list_buf, list_start
         if list_buf:
             header = '~~~ list type="number"' if list_numbered else '~~~ list'
-            if list_numbered and list_start > 1:
+            if list_numbered and list_start != 1:
                 header += f' start="{list_start}"'
             out.extend(['', header])
             for i, item in enumerate(list_buf):
@@ -2007,6 +2078,7 @@ def _import_docx(path, report, stem):
     except Exception:                             # older python-docx: no tables
         body = list(doc.paragraphs)
     numbering = _numbering_formats(doc)
+    starts = _numbering_starts(doc)
     list_counts = {}        # numId -> items so far at the top level of that list
 
     top_level, title_para = _top_heading_level(body)
@@ -2082,6 +2154,18 @@ def _import_docx(path, report, stem):
             out.extend(['', '#' * level + ' ' + text, ''])
             continue
         if not text:
+            # an empty numbered item still takes its number: Word prints the
+            # next item as 3, not 2 (bug hunt 38.5). The list breaks there and
+            # picks up again with the right start.
+            num_id, ilvl = _num_ref(p)
+            fmt = numbering.get((num_id, ilvl)) if num_id else None
+            if num_id and fmt and fmt not in ('bullet', 'none'):
+                key = (num_id, ilvl)
+                if list_buf and list_key == key:
+                    flush_list()
+                list_counts[key] = list_counts.get(key, 0) + 1
+                for k in [k for k in list_counts if k[0] == num_id and k[1] > ilvl]:
+                    del list_counts[k]
             continue
         try:
             centred = p.alignment is not None and 'CENTER' in str(p.alignment)
@@ -2136,7 +2220,7 @@ def _import_docx(path, report, stem):
                 list_numbered, list_key = numbered, key
                 # a list picked up again after its nested items carries on
                 # counting where it was
-                list_start = list_counts.get(key, 0) + 1
+                list_start = starts.get(key, 1) + list_counts.get(key, 0)
             if num_id:
                 list_counts[key] = list_counts.get(key, 0) + 1
                 for k in [k for k in list_counts if k[0] == num_id and k[1] > ilvl]:

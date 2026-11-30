@@ -32,6 +32,7 @@ import matter as _matter
 import bookindex as _bookindex
 import ornaments as _orn
 from manuscript import page_map_key as _ms_page_map_key
+from manuscript import table_header_rows as _ms_table_header_rows
 from manuscript import (_inline as _ms_inline_raw, book_anchors as _ms_book_anchors,
                         chapter_numbers as _ms_numbers,
                         map_block_texts as _ms_map_texts,
@@ -2912,7 +2913,8 @@ _COL_EPS = 0.01
 
 def _heads(f):
     """Whether a flowable heads what follows it, and so can't end a column."""
-    return isinstance(f, HeadingPara) or bool(f.getKeepWithNext())
+    return (isinstance(f, HeadingPara) or bool(f.getKeepWithNext())
+            or bool(getattr(f, '_ts_heads', False)))
 
 
 def _keep_pos(whole, first):
@@ -4310,11 +4312,49 @@ def _render_journal_block(block_paras, attrs, db, fonts, st, avail_w, hyph,
     return out
 
 
+class _CaptionRoom(Flowable):
+    """Before a table's caption: a page (frame) break unless the caption, the
+    repeating header and the first body row fit in the room left.
+
+    `keepWithNext` on the caption did this job by keeping the caption with the
+    *whole* table, so a long table that could start here moved to the next page
+    as soon as it had a caption (bug hunt 38.8). Inside a column run it wraps
+    with unlimited room and does nothing: the run keeps the caption (which it
+    treats as a heading) with what follows itself."""
+    locChanger = 1
+
+    def __init__(self, cap, tbl):
+        super().__init__()
+        self._cap, self._tbl = cap, tbl
+
+    def wrap(self, aw, ah):
+        try:
+            need = self._cap.wrap(aw, ah)[1] + self._cap.getSpaceAfter()
+            self._tbl.wrap(aw, ah)
+            first = min(len(self._tbl._rowHeights), (self._tbl.repeatRows or 0) + 1)
+            need += sum(self._tbl._rowHeights[:first])
+        except Exception:
+            need = 0
+        if ah < need:
+            f = self._doctemplateAttr('frame')
+            if f and not getattr(f, '_atTop', 0):
+                from reportlab.platypus.doctemplate import FrameBreak
+                f.add_generated_content(FrameBreak)
+        return 0, 0
+
+    def draw(self):
+        pass
+
+
 class _TallRowTable(Table):
     """A table that splits between rows, as ever, and inside a row only when it
     must: a row refused once and refused again with as much room (a fresh page)
     is taller than any page, and used to abort the build. Rows that merely
-    don't fit at a page's foot still go over whole."""
+    don't fit at a page's foot still go over whole.
+
+    A repeating header so tall that no body row fits beneath it on a fresh page
+    can't repeat at all: the table then splits as if the header didn't repeat
+    (it prints once, at the start) rather than abort the build."""
     _ts_refused = None
 
     def split(self, availWidth, availHeight):
@@ -4322,13 +4362,18 @@ class _TallRowTable(Table):
         if parts:
             return parts
         if self._ts_refused is not None and availHeight >= self._ts_refused - 0.5:
-            self.splitInRow = 1
-            parts = Table.split(self, availWidth, availHeight)
-            self.splitInRow = 0
-            for p in parts:
-                p.splitInRow = 0
-            if parts:
-                return parts
+            repeat = self.repeatRows
+            tries = [(repeat, 1)] + ([(0, 0), (0, 1)] if repeat else [])
+            for rows, in_row in tries:
+                self.repeatRows, self.splitInRow = rows, in_row
+                try:
+                    parts = Table.split(self, availWidth, availHeight)
+                finally:
+                    self.repeatRows, self.splitInRow = repeat, 0
+                for p in parts:
+                    p.splitInRow = 0
+                if parts:
+                    return parts
         self._ts_refused = availHeight
         return []
 
@@ -5009,19 +5054,34 @@ def _render_list_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=None
     except (TypeError, ValueError):
         n = 1
 
+    labels = [_num_label(lm.get('number_format', '{n}.'), n + i) if numbered else bullet
+              for i in range(len(block_paras))]
+    # every item's text starts at the same edge as its wrapped lines: the hang
+    # widens to the widest marker plus two spaces (so 99 and 100 line up), and
+    # each marker is padded out to exactly that
+    face = fonts['regular']
+    nbsp = stringWidth(' ', face, size) or size * 0.25
+    widths = [stringWidth(lb, face, size) for lb in labels]
+    hang = max([hang] + [w + 2 * nbsp for w in widths])
+
+    def pad(w):
+        whole = int(w // nbsp)
+        part = w - whole * nbsp
+        out = f'<font size="{size}">' + '&#160;' * whole + '</font>' if whole else ''
+        if part > 0.01:
+            out += f'<font size="{size * part / nbsp:.3f}">&#160;</font>'
+        return out
+
     item_style = ParagraphStyle(
-        'listitem', parent=st['body'], fontName=fonts['regular'],
+        'listitem', parent=st['body'], fontName=face,
         fontSize=size, leading=lead, alignment=TA_LEFT,
         leftIndent=indent + hang, firstLineIndent=-hang,
         spaceBefore=0, spaceAfter=gap,
     )
     out = [Spacer(1, space)]
     for i, (_, text) in enumerate(block_paras):
-        marker = _esc_markup(_num_label(lm.get('number_format', '{n}.'), n + i)
-                             if numbered else bullet)
         body = _hyphenate_markup(text, hyph) if hyph else text
-        # a real tab would need tabstops; a fixed-width space keeps it simple
-        out.append(Paragraph(f'{marker}<font size="{size}">&#160;&#160;</font>{body}',
+        out.append(Paragraph(f'{_esc_markup(labels[i])}{pad(hang - widths[i])}{body}',
                              item_style))
     out.append(Spacer(1, space - gap if space > gap else 0))
     return out
@@ -5103,8 +5163,10 @@ def _table_rows(block_paras):
     empty cell.
     """
     rows = [text.split(_MS_CELL) for _, text in block_paras if text is not None]
-    rows = [r for r in rows if any(c.strip() for c in r)]
-    if not rows:
+    # a row of empty cells (` | | `) is a deliberate blank row; only a row
+    # with no cells at all is nothing (bug hunt 38.10)
+    rows = [r for r in rows if len(r) > 1 or any(c.strip() for c in r)]
+    if not any(c.strip() for r in rows for c in r):
         return []
     cols = max(len(r) for r in rows)
     return [r + [''] * (cols - len(r)) for r in rows]
@@ -5167,6 +5229,30 @@ def _word_widths(runs, size):
     return out
 
 
+def _floor_widths(widths, target_w, floor):
+    """Widths raised to at least `floor` each (the padding and one em: a
+    column narrower than its own padding aborts the build), the excess taken
+    from the wider columns in proportion, still summing to target_w."""
+    cols = len(widths)
+    if not cols:
+        return widths
+    if floor * cols >= target_w:
+        return [target_w / cols] * cols
+    out = list(widths)
+    for _ in range(cols):
+        low = [c for c in range(cols) if out[c] < floor - 1e-6]
+        if not low:
+            break
+        for c in low:
+            out[c] = floor
+        rest = [c for c in range(cols) if c not in low and out[c] > floor]
+        over = sum(out) - target_w
+        room = sum(out[c] - floor for c in rest) or 1.0
+        for c in rest:
+            out[c] -= over * (out[c] - floor) / room
+    return out
+
+
 def _table_widths(measured, attrs, target_w, size, pad):
     """Column widths in points, summing to target_w.
 
@@ -5192,7 +5278,8 @@ def _table_widths(measured, attrs, target_w, size, pad):
             shares = []
         if shares and sum(shares) > 0:
             shares = (shares + [shares[-1]] * cols)[:cols]
-            return [target_w * s / sum(shares) for s in shares]
+            return _floor_widths([target_w * s / sum(shares) for s in shares],
+                                 target_w, pad + size)
 
     nat, minw = [], []
     for c in range(cols):
@@ -5207,7 +5294,7 @@ def _table_widths(measured, attrs, target_w, size, pad):
     total_nat = sum(nat) or 1.0
     # everything fits unwrapped (or nothing can): share the measure out by need
     if total_nat <= target_w or sum(minw) >= target_w:
-        return [target_w * n / total_nat for n in nat]
+        return _floor_widths([target_w * n / total_nat for n in nat], target_w, pad + size)
 
     slack = target_w - sum(minw)
     extra = [max(0.0, nat[c] - minw[c]) for c in range(cols)]
@@ -5238,8 +5325,8 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
         return []
     cols = len(rows[0])
 
-    header = str(attrs.get('header', 'yes')).strip().lower() not in ('no', 'false', '0')
-    header = header and len(rows) > 1
+    nhead = _ms_table_header_rows(attrs, len(rows))
+    header = nhead > 0
 
     # per-column alignment; a short list repeats its last entry
     aligns = [a.strip().lower() for a in (attrs.get('align', '') or '').split(',') if a.strip()]
@@ -5263,9 +5350,9 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
     # each cell as runs of (text, face): a **bold** word in a body cell is
     # set in the bold file, and measured in the regular one it split across
     # two lines in a column that had room for it
-    measured = [[_markup_runs(cell_text(t, header and r == 0), fonts,
-                              bold=header and r == 0 and hstyle_name == 'bold',
-                              italic=header and r == 0 and hstyle_name == 'italic')
+    measured = [[_markup_runs(cell_text(t, r < nhead), fonts,
+                              bold=r < nhead and hstyle_name == 'bold',
+                              italic=r < nhead and hstyle_name == 'italic')
                  for t in row]
                 for r, row in enumerate(rows)]
 
@@ -5284,7 +5371,7 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
 
     data = []
     for r, row in enumerate(rows):
-        is_head = header and r == 0
+        is_head = r < nhead
         line = []
         for c, text in enumerate(row):
             body = cell_text(text, is_head)
@@ -5294,7 +5381,7 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
             line.append(cls(body, cell_style(c, is_head)))
         data.append(line)
 
-    tbl = _TallRowTable(data, colWidths=widths, repeatRows=1 if header else 0,
+    tbl = _TallRowTable(data, colWidths=widths, repeatRows=nhead,
                 hAlign=tm.get('align', 'CENTER').upper())
     style = [
         ('VALIGN',        (0, 0), (-1, -1), 'TOP'),
@@ -5313,7 +5400,7 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
     elif rules != 'none':                       # 'header' — the book default
         style.append(('LINEABOVE', (0, 0), (-1, 0), rule_w * 1.6, ink))
         if header:
-            style.append(('LINEBELOW', (0, 0), (-1, 0), rule_w, ink))
+            style.append(('LINEBELOW', (0, nhead - 1), (-1, nhead - 1), rule_w, ink))
         style.append(('LINEBELOW', (0, -1), (-1, -1), rule_w * 1.6, ink))
     tbl.setStyle(TableStyle(style))
 
@@ -5333,9 +5420,9 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
         )
         cap = Paragraph(_ms_inline(caption, False), cap_style)
         # keep the caption with the table's first rows; never KeepTogether the
-        # whole table, which must be free to split across pages
-        cap.keepWithNext = True
-        out.append(cap)
+        # whole table (keepWithNext does), which must be free to split
+        cap._ts_heads = True
+        out += [_CaptionRoom(cap, tbl), cap]
     out += [tbl, Spacer(1, space)]
     return out
 

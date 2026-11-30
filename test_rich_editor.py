@@ -228,6 +228,8 @@ EXPECT = {
     'bh36-nested-in-link': '[*before **bold** after*](https://example.test) and *a* [*b **c** d*](#x)\n',
     'bh36-label-bracket': '[Map \\[draft\\]](https://example.test/map)\n / 1 Map [draft] https://example.test/map',
     'bh36-intraword-underscore': 'Use first_name and last_name, |i:this| one.',
+    'bh38-paste-row': '# One\n\n~~~ table\nRegion | Count\nSouth | 4\nNorth | 12\n~~~\n',
+    'bh38-list-markers': 'num li 4 / num li 4 / bullet -',
     'bh33-span-sentinel': json.dumps('# One\n\na 0 b *c 0* **d**\n', ensure_ascii=False),
 }
 

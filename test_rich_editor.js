@@ -471,6 +471,24 @@ f.onload = function () {
     loadMd('# Draft [working | Ada \\]\n\nText.\n');
     return q('.wb-chapter').textContent + ' / ' + q('.wb-chapter').dataset.byline;
   });
+  // ---- bug hunt round 9, section 38: tables and lists
+  run('bh38-paste-row', function () {
+    // a pasted HTML row keeps its cells
+    loadMd('# One\n\n~~~ table\nRegion | Count\nSouth | 4\n~~~\n');
+    var row = rich.querySelectorAll('.wb-doc[data-btype="table"] .wb-doc-para')[1];
+    caret(row, true); enter();
+    paste('<table><tr><td>North</td><td>12</td></tr></table>', 'North\t12');
+    return getMd();
+  });
+  run('bh38-list-markers', function () {
+    // numbered for `number` and `numbered`, counting from `start=`
+    loadMd('# One\n\n~~~ list type="number" start="5"\nA\nB\n~~~\n\n'
+           + '~~~ list type="numbered" start="5"\nC\n~~~\n\n~~~ list\nD\n~~~\n');
+    return Array.prototype.map.call(rich.querySelectorAll('.wb-doc[data-btype="list"]'), function (el) {
+      return (el.classList.contains('wb-list-num') ? 'num ' : 'bullet ')
+        + (el.querySelector('.wb-doc-body').style.counterReset || '-');
+    }).join(' / ');
+  });
   run('bh33-span-sentinel', function () {
     // the emphasis parser's own sentinel, typed as text, stays text
     loadMd('# One\n\na 0 b *c 0* **d**\n');
