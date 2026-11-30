@@ -1501,10 +1501,7 @@ def _preflight(build_result, preset, page_count, paper=None, binding=None, retai
                               scene_image=build_result.get('scene_image_missing', ''))
 
     if build_result.get('page_background_missing'):
-        checks.append({'label': 'Page background', 'ok': False, 'detail': (
-            f'The style’s page background {build_result["page_background_missing"]} isn’t in '
-            'the figure library, or can’t be read, so the pages print without it - upload '
-            'it on the Figures page, or pick another in the style')})
+        checks.append(_background_check(build_result['page_background_missing']))
 
     if build_result.get('text_glyphs_missing'):
         checks.append({'label': 'Letters the font lacks', 'ok': False, 'detail': (
@@ -1641,6 +1638,17 @@ def _preflight(build_result, preset, page_count, paper=None, binding=None, retai
             lo, hi = _KDP_HARDCOVER_PAGES
             on = " for a hardcover"
         kdp_ok = lo <= page_count <= hi
+        if (retailer or 'kdp') != 'kdp':
+            # KDP's limits are KDP's: a package for another printer failed on
+            # them (bug hunt 40.13). They stay as a guide, not a failed check.
+            label = ('your printer' if retailer not in WRAP_RETAILERS or retailer == 'generic'
+                     else WRAP_RETAILERS[retailer]['label'])
+            checks.append({'label': 'Page count', 'ok': True, 'detail': (
+                f'{page_count} pages — ' + (f'within KDP\'s range{on} ({lo}–{hi}). '
+                                            if kdp_ok else
+                                            f'outside KDP\'s range{on} ({lo}–{hi}). ')
+                + f'Check the page limits {label} sets')})
+            return checks
         checks.append({'label': 'Page count', 'ok': kdp_ok,
                        'detail': (f'{page_count} pages — within KDP range{on} ({lo}–{hi})'
                                   if kdp_ok else
@@ -1710,6 +1718,13 @@ def _press_report(pdf_name, build_result):
         return None
 
 
+def _background_check(src, made='print'):
+    return {'label': 'Page background', 'ok': False, 'detail': (
+        f'The style’s page background {src} isn’t in the figure library, or can’t be '
+        f'read, so the pages {made} without it - upload it on the Figures page, or pick '
+        'another in the style')}
+
+
 def _epub_checks(path, ms=None, meta=None, preset=None):
     """Our EPUB checks for a file anywhere on disk, plus epubcheck if installed.
 
@@ -1734,6 +1749,11 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
             checks += fixed_epub.notes(ms, meta, preset)
         except Exception:
             logging.exception('page-by-page ebook notes failed')
+        # its pages are drawn over the style's background, as the screen PDF's
+        # are, and one gone left white text on white unannounced (40.6)
+        gone = engine.page_background_missing(preset or {})
+        if gone:
+            checks.append(_background_check(gone, 'are drawn'))
     if ms is not None and meta is not None:
         # a placed design whose picture or font has gone renders without it,
         # yet as a whole picture - the file alone reads as complete (35.10)
@@ -2418,9 +2438,10 @@ def _f(form, key, default):
 def _fsize(form, key, default):
     """A type size from the cover editor: a size of 0 or less draws nothing and
     broke the classic frame's shrink-to-fit (it scales by the size), so it falls
-    back to the template's own."""
+    back to the template's own. No cover is taller than 1000 pt, and a size
+    like 1e18 kept its shrink-to-fit stepping down a point at a time forever."""
     v = _f(form, key, default)
-    return v if v > 0 else default
+    return min(v, engine._MAX_TYPE) if v > 0 else default
 
 
 # What each style number may be. The editor's page can't hold these back (its
@@ -2978,6 +2999,9 @@ def _parse_emblems(form):
             'image': img,
             'slot':  slot if slot in EMBLEM_SLOTS else 'top-center',
             'w':     _f(form, f'emblem{i}_w', 0.7),
+            # which editor field it came from: with Emblem 1 empty, the one
+            # item saved was read back into Emblem 1 (bug hunt 40.14)
+            'field': i,
         })
     return out
 
@@ -3217,7 +3241,7 @@ def furniture_options():
 
 @app.route('/editor/new')
 def editor_new():
-    return render_template('editor.html', pid=None, p=DEFAULTS, is_new=True,
+    return render_template('editor.html', pid=None, p=DEFAULTS, is_new=True, foot_defaults=engine.FOOTNOTE_DEFAULTS,
                            fonts=list_fonts(), trim_presets=TRIM_PRESETS,
                            ornaments=ornament_tiles(), figures=list_figures(),
                            furniture=furniture_options())
@@ -3237,7 +3261,7 @@ def _style_version(pid):
 
 @app.route('/editor/<pid>')
 def editor(pid):
-    return render_template('editor.html', pid=pid, p=load_preset(pid), is_new=False,
+    return render_template('editor.html', pid=pid, p=load_preset(pid), is_new=False, foot_defaults=engine.FOOTNOTE_DEFAULTS,
                            version=_style_version(pid),
                            fonts=list_fonts(), trim_presets=TRIM_PRESETS,
                            ornaments=ornament_tiles(), figures=list_figures(),

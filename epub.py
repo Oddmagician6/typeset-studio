@@ -119,12 +119,18 @@ def _endnotes_xhtml(chapters, preset):
         return text
     _ms_map_texts(chapters, collect)
 
+    # an untitled chapter is named as its opener and the PDF's Notes page name
+    # it - the style's number format, its printed number - not by its place
+    # (`Chapter 2` for `Book 1` after an unnumbered prologue, 40.12)
+    nums = _ms_numbers(chapters)
+    num_fmt = (preset.get('chapter') or {}).get('number_format', 'Chapter {n}')
     for i, ch in enumerate(chapters, start=1):
         notes = ch.get('notes') or []
         if not notes:
             continue
         if em.get('group_by_chapter', True):
-            label = ch.get('title') or f'Chapter {i}'
+            label = ch.get('title') or (_num_label(num_fmt, nums[i - 1])
+                                        if nums[i - 1] is not None else f'Chapter {i}')
             body.append(f'  <h2 class="note-group">{_text_to_html(label)}</h2>')
         for note in notes:
             # a note citing a note links to that entry, here on the same page
@@ -872,8 +878,10 @@ def _matter_xhtml(heading, text, css_class, style='body', smartquotes=True):
     return _xhtml(heading or 'Front Matter', body)
 
 
-def _figure_html(caption_paras, attrs, figures):
-    """<figure> for a ~~~ figure block. `figures` maps src -> in-zip href."""
+def _figure_html(caption_paras, attrs, figures, fig=None):
+    """<figure> for a ~~~ figure block. `figures` maps src -> in-zip href;
+    `fig` is the style's figure settings, for what the block doesn't say."""
+    fig = fig if isinstance(fig, dict) else {}
     src   = (attrs.get('src', '') or '').strip()
     href  = (figures or {}).get(src)
     # its own alt, else its caption's words; never the file name, which says
@@ -882,7 +890,11 @@ def _figure_html(caption_paras, attrs, figures):
     alt = (attrs.get('alt', '') or '').strip() or html.unescape(_strip_tags(
         ' '.join(t for _, t in caption_paras if t))).strip()
     alt   = html.escape(alt, quote=True)
-    width = (attrs.get('width', '') or '').strip()
+    # the block's own width and alignment, else the style's, as the PDF has
+    # them: the EPUB read the block alone, and a figure the style set at 30%
+    # on the right filled the measure, centred (bug hunt 40.11)
+    width = str(attrs.get('width', '') or fig.get('width', '') or '').strip()
+    align = str(attrs.get('align', '') or fig.get('align', '') or '').strip().lower()
     style = ''
     if width:
         try:                                     # fraction of the column, as a %
@@ -896,7 +908,9 @@ def _figure_html(caption_paras, attrs, figures):
         # a page of its own: its width is a limit, not a size. A fixed width
         # with the 92vh height cap squashed a tall portrait (bug hunt 35.12)
         style = style.replace('"width:', '"max-width:')
-    out = [f'  <figure class="{cls}">']
+    fstyle = (f' style="text-align:{align}"'
+              if align in ('left', 'right') and cls == 'figure' else '')
+    out = [f'  <figure class="{cls}"{fstyle}>']
     if href:
         out.append(f'    <img src="{href}" alt="{alt}"{style}/>')
     else:
@@ -1220,7 +1234,8 @@ def _chapter_xhtml(idx, chapter, preset, figures=None, number=None, art_href='',
             btype  = meta.get('_type', '')
             attrs  = {k: v for k, v in meta.items() if k != '_type'}
             if btype == 'figure':
-                lines.extend(_figure_html(val, attrs, figures))
+                lines.extend(_figure_html(val, attrs, figures,
+                                          (preset or {}).get('figure')))
                 no_indent_next = True
                 continue
             if btype == 'page':

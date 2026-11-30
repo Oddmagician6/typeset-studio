@@ -649,6 +649,11 @@
         <legend>Notes</legend>
         <div class="fs-body">
           {% set en = p.get('endnotes', {}) %}
+          {# what the build uses for a setting the style leaves out: footnotes
+             set tighter than a Notes page, and the form showed (and a save
+             wrote) the Notes page's, moving the notes (40.10) #}
+          {% set en_d = foot_defaults if en.get('placement') == 'foot'
+                        else {'line_leading': 1.35, 'indent': 0.3, 'entry_gap': 3.0} %}
           <div class="row">
             <div class="field"><label>Where the notes go</label>
               <span class="hint">same writing either way — only the placement changes</span>
@@ -681,13 +686,13 @@
             <div class="field num"><label>Note size</label><span class="hint">points · 0 = body − 1</span>
               <input type="number" step="0.25" name="en_font_size" value="{{ en.get('font_size', 0) }}"></div>
             <div class="field num"><label>Note leading</label><span class="hint">× size</span>
-              <input type="number" step="0.01" name="en_line_leading" value="{{ en.get('line_leading', 1.35) }}"></div>
+              <input type="number" step="0.01" name="en_line_leading" value="{{ en.get('line_leading', en_d.line_leading) }}"></div>
             <div class="field num"><label>Number indent</label><span class="hint">inches · hanging</span>
-              <input type="number" step="0.05" name="en_indent" value="{{ en.get('indent', 0.3) }}"></div>
+              <input type="number" step="0.05" name="en_indent" value="{{ en.get('indent', en_d.indent) }}"></div>
           </div>
           <div class="row">
             <div class="field num"><label>Between notes</label><span class="hint">points</span>
-              <input type="number" step="0.5" name="en_entry_gap" value="{{ en.get('entry_gap', 3.0) }}"></div>
+              <input type="number" step="0.5" name="en_entry_gap" value="{{ en.get('entry_gap', en_d.entry_gap) }}"></div>
             <div class="field num"><label>Before each chapter group</label><span class="hint">points</span>
               <input type="number" step="0.5" name="en_group_gap" value="{{ en.get('group_gap', 12.0) }}"></div>
             <div class="field num"><label>Reference marker size</label><span class="hint">× body size</span>

@@ -104,6 +104,17 @@ def _num(v, default=0.0):
         return default
 
 
+# The largest type a cover sets. The shrink-to-fit loops step down a point at
+# a time, and a size of 1e18 (accepted as a finite number) never moved: no
+# cover is taller than this, so nothing bigger can fit anyway.
+_MAX_TYPE = 1000.0
+
+
+def _type_cap(size):
+    """A cover type size the shrink-to-fit loops can walk down from."""
+    return min(size, _MAX_TYPE) if size == size else _MAX_TYPE
+
+
 def _cover_asset_path(name):
     """Resolve a cover-asset filename against the asset dir, font dir, or abs path."""
     if not name:
@@ -1059,9 +1070,10 @@ def _paint_cover_panel(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     title_y = lay.get('title', tt.get('y', 0.585))
     title = (meta.get('title') or '').upper()
     last_y = yat(title_y)
-    tsize = tt.get('size', 40)
+    tsize = _num(tt.get('size', 40), 40)
     if not tsize or tsize <= 0:          # a template saved with a size of 0
         tt, tsize = dict(tt, size=40), 40
+    tsize = _type_cap(tsize)
     if title:
         maxw = inner_w - 0.4 * inch
         trk = tt.get('tracking', 0.6)
@@ -1240,7 +1252,7 @@ def _design_photographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     tt = tpl.get('title', {})
     title = (meta.get('title') or '').upper()
     title_y = y0 + h * _num(ph.get('title_y', 0.30), 0.30)
-    tsize = _num(ph.get('title_size', 52), 52)
+    tsize = _type_cap(_num(ph.get('title_size', 52), 52))
     trk = _num(tt.get('tracking', 1.0), 1.0)
     last_y = title_y
     if title:
@@ -1335,6 +1347,7 @@ def _fit_title_lines(text, font, size, max_w, tracking, min_size=16):
     Returns (lines, size). Shared by the type-forward design families."""
     if not text:
         return [], size
+    size = _type_cap(size)
     lines = _wrap_tracked(text, font, size, max_w, tracking)
     while size > min_size and any(
             stringWidth(ln, font, size) + tracking * max(len(ln) - 1, 0) > max_w
@@ -1353,6 +1366,7 @@ def _shrink_to_clear(title, font, size, max_w, tracking, min_size, bottom, floor
     `bottom(lines, size)` is where the cluster's lowest ink sits at that size.
     A title that already clears is returned unchanged. Returns (lines, size).
     """
+    size = _type_cap(size)
     lines = _wrap_tracked(title, font, size, max_w, tracking)
     while size > min_size and bottom(lines, size) < floor:
         size -= 1
@@ -3231,6 +3245,21 @@ class DropCap(Flowable):
 
     def wrap(self, availWidth, availHeight):
         leading = self.body.leading
+        # a cap sunk deeper than the text area holds lines can't be set on any
+        # page, and the build stopped (a 10-line cap at 45 pt leading in a
+        # 419 pt frame): it sinks as deep as the page allows
+        if not hasattr(self, '_want'):
+            self._want = max(1, int(_num(self.lines, 3)))
+        lines = self._want
+        if self._page_h and leading > 0:
+            lines = max(1, min(lines, int(self._page_h // leading)))
+        # nor so wide it takes more than half the column: the lines beside it
+        # were a letter wide, and in a narrow column (two-column Large Print)
+        # a broad initial reached across the gutter
+        while lines > 1 and stringWidth(self._cap, self.cap_font,
+                                        leading * lines * 0.92) > availWidth / 2.0:
+            lines -= 1
+        self.lines = lines
         self.cap_size = leading * self.lines * 0.92
         cw = stringWidth(self._cap, self.cap_font, self.cap_size)
         self.cap_w = cw + self.body.fontSize * 0.16
@@ -3787,6 +3816,19 @@ class BookDoc(BaseDocTemplate):
         if flowables and flowables[0] is not f:
             _keep_pos(f, flowables[0])          # split: the rest goes on
 
+    # A folio or running-head gap wider than its margin set every page number
+    # (or head) beyond the trim, off the page (bug hunt 40.5): the baseline
+    # stops 0.25" inside the trim - the printers' live area - or at the
+    # margin's own edge when the margin is narrower than that.
+    def _folio_y(self, fo):
+        y = self._bottom - _num(fo.get('gap'), 0.42) * inch
+        return max(y, min(self._bottom, 0.25 * inch))
+
+    def _head_y(self, rh):
+        y = self._ph - self._top + _num(rh.get('gap'), 0.28) * inch
+        cap = _num(rh.get('size'), 8.5) * 0.75
+        return min(y, max(self._ph - self._top, self._ph - 0.25 * inch - cap))
+
     def _draw_page_ornaments(self, canv, opener, text_left, tw):
         """The style's page furniture (#74 Phase 3b): a header bar under the
         running head (not on chapter openers, like the running head), a footer
@@ -3802,7 +3844,7 @@ class BookDoc(BaseDocTemplate):
         head = _orn.furniture(fu.get('header'), 'header')
         if head and not opener:
             h = tw / head['aspect']
-            rh_gap = self.preset['running_head']['gap'] * inch
+            rh_gap = self._head_y(self.preset['running_head']) - (self._ph - self._top)
             y = self._ph - self._top + rh_gap * 0.42 - h / 2
             _draw_ornament(canv, head['id'], text_left, y, tw, h, color=ink)
         foot = _orn.furniture(fu.get('footer'), 'footer')
@@ -3810,7 +3852,7 @@ class BookDoc(BaseDocTemplate):
             h = tw / foot['aspect']
             fo = self.preset['folio']
             if fo.get('show', True):
-                top_of_folio = self._bottom - fo['gap'] * inch + fo['size'] * 0.75
+                top_of_folio = self._folio_y(fo) + fo['size'] * 0.75
                 y = (self._bottom + top_of_folio) / 2 - h / 2
             else:
                 # no folio to sit above: the middle of the foot margin (the
@@ -3893,7 +3935,7 @@ class BookDoc(BaseDocTemplate):
 
         rh = p['running_head']
         if rh['show'] and not opener:
-            y = self._ph - self._top + rh['gap'] * inch
+            y = self._head_y(rh)
             canv.setFont(self.head_font, rh['size'])
             canv.setFillGray(0.2)
             txt = self._running_head(recto)
@@ -3905,7 +3947,7 @@ class BookDoc(BaseDocTemplate):
 
         fo = p['folio']
         if fo['show'] and not (opener and fo.get('hide_on_opener')):
-            y = self._bottom - fo['gap'] * inch
+            y = self._folio_y(fo)
             canv.setFont(self.head_font, fo['size'])
             canv.setFillGray(0.2)
             if fo['position'] == 'outer':
@@ -4187,7 +4229,8 @@ def _opening_para(text, st, preset, fonts, hyph=None):
                               word_gap=rest[:1].isspace())]
     if style == 'smallcaps_leadin':
         words = plain.split(' ')
-        n     = preset['chapter'].get('leadin_words', 4)
+        # a style file may say 4.0: a float can't slice the words (40.3)
+        n     = max(0, int(_num(preset['chapter'].get('leadin_words', 4), 4)))
         lead, rest = ' '.join(words[:n]), ' '.join(words[n:])
         lead, rest = _restore_links([lead, rest], opens)
         big   = int(st['first'].fontSize * 1.05)
@@ -6183,15 +6226,21 @@ def _note_text_markers(text, ch_idx, size, link):
 _FN_SCHEME = 'tsfn://'          # measuring-pass marker; never reaches a real build
 
 
+FOOTNOTE_DEFAULTS = {'line_leading': 1.25, 'indent': 0.22, 'entry_gap': 2.0}
+
+
 def _footnote_style(preset, fonts, st):
     em   = preset.get('endnotes', {})
     size = em.get('font_size', 0) or (st['body'].fontSize - 2.0)
     return ParagraphStyle(
         'footnote', parent=st['body'], fontName=fonts['regular'],
-        fontSize=size, leading=size * em.get('line_leading', 1.25),
-        leftIndent=em.get('indent', 0.22) * inch,
-        firstLineIndent=-em.get('indent', 0.22) * inch,
-        alignment=TA_LEFT, spaceBefore=0, spaceAfter=em.get('entry_gap', 2.0))
+        # footnotes set tighter than the Notes page when the style doesn't say;
+        # the style editor shows these for a style with notes at the foot (40.10)
+        fontSize=size, leading=size * em.get('line_leading', FOOTNOTE_DEFAULTS['line_leading']),
+        leftIndent=em.get('indent', FOOTNOTE_DEFAULTS['indent']) * inch,
+        firstLineIndent=-em.get('indent', FOOTNOTE_DEFAULTS['indent']) * inch,
+        alignment=TA_LEFT, spaceBefore=0,
+        spaceAfter=em.get('entry_gap', FOOTNOTE_DEFAULTS['entry_gap']))
 
 
 def _footnote_flowables(chapters, preset, fonts, st):
@@ -6996,15 +7045,28 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
             elif need_break:
                 story.append(PageBreak())
             story.append(BlankMarker())   # suppress folio/running-head on divider
-            sink_pts = pd.get('sink', 0.38) * text_h
-            story.append(Spacer(1, sink_pts))
+            heads = []
             if pd.get('show_number', True):
                 label = _num_label(pd.get('number_format', 'Part {n}'), ch_part_num)
-                story.append(Paragraph(_esc_markup(label), st['part_num']))
-                story.append(Spacer(1, 0.15 * inch))
+                heads.append(Paragraph(_esc_markup(label), st['part_num']))
+                heads.append(Spacer(1, 0.15 * inch))
             if ch_part.get('title'):
                 # titles are plain text: `The <Tide>` prints as written
-                story.append(Paragraph(_esc_markup(ch_part['title']), st['part_title']))
+                heads.append(Paragraph(_esc_markup(ch_part['title']), st['part_title']))
+            # as with a chapter opener, the sink leaves room for the number and
+            # title under it: a sink near 1 left the divider page blank and set
+            # them on the next one (bug hunt 40.4)
+            need = 0.0
+            for f in heads:
+                try:
+                    need += (f.wrap(avail_w, text_h)[1] + f.getSpaceBefore()
+                             + f.getSpaceAfter())
+                except Exception:
+                    pass
+            sink_pts = max(0.0, _num(pd.get('sink', 0.38), 0.38)) * text_h
+            sink_pts = max(0.0, min(sink_pts, text_h - need - 2.0))
+            story.append(Spacer(1, sink_pts))
+            story.extend(heads)
             story.append(OutlineMarker(_esc_markup(
                 ch_part.get('title') or _num_label(pd.get('number_format', 'Part {n}'),
                                                    ch_part_num))))
@@ -7754,6 +7816,16 @@ def page_background_src(preset):
     return str(_section(preset, 'page_background').get('image') or '').strip()
 
 
+def page_background_missing(preset):
+    """The style's page-background picture when it is gone or unreadable (the
+    pages are then set without it), else ''. The parchment is made on use."""
+    src = page_background_src(preset)
+    if not src or src == PARCHMENT:
+        return ''
+    path = _figure_asset_path(src)
+    return src if not path or picture_unreadable(path) else ''
+
+
 def page_background(preset):
     """A style's page background as {path, color, opacity}, or None (none set).
 
@@ -8417,12 +8489,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         # a page background printed only with bleed (or on screen): its
         # picture gone or unreadable leaves the colour, or white, unannounced
         'page_background_missing': (
-            page_background_src(preset)
-            if (bleed_on or screen) and page_background_src(preset)
-            and page_background_src(preset) != PARCHMENT
-            and (not _figure_asset_path(page_background_src(preset))
-                 or picture_unreadable(_figure_asset_path(page_background_src(preset))))
-            else ''),
+            page_background_missing(preset) if (bleed_on or screen) else ''),
         'cover_template_gone': (meta.get('cover_template') or '?')
                                if meta.get('cover_mode') == 'designed'
                                and not meta.get('cover_template_data') else '',

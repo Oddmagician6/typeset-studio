@@ -56,7 +56,7 @@
               {{ keep(proj.preset, presets|map(attribute='id')|list,
                       '“' ~ proj.preset ~ '” - no longer in your styles: pick another') }}
               {% for item in presets %}
-                <option value="{{ item.id }}" {{ 'selected' if item.id == proj.preset }}>{{ item.data.name }}</option>
+                <option value="{{ item.id }}" data-start="{{ (item.data.chapter or {}).start or 'recto' }}" {{ 'selected' if item.id == proj.preset }}>{{ item.data.name }}</option>
               {% endfor %}
             </select></div>
         </div>
@@ -250,7 +250,12 @@
             </select></div>
         </div>
         <div class="check"><input type="checkbox" id="rhs" name="right_hand_starts" {{ 'checked' if proj.get('right_hand_starts', True) }}>
-          <label for="rhs">Add blank pages so the story and each chapter start on a right-hand page</label></div>
+          <label for="rhs">Add blank pages so the story and each chapter start on a right-hand page</label>
+          <!-- the style's "Start each chapter on" has the last word on chapters:
+               ticked, this promised right-hand chapters the style didn't set (40.7) -->
+          <span class="hint" id="rhs-any" hidden>The style you picked starts chapters on the next
+            available page, so only the story is moved to a right-hand page. To start every chapter
+            on one, set <em>Start each chapter on</em> in the style.</span></div>
         <div class="check"><input type="checkbox" id="toc" name="include_toc" {{ 'checked' if proj.get('include_toc') }}>
           <label for="toc">Include a table of contents</label></div>
       </div>
@@ -414,6 +419,20 @@
     <input type="hidden" name="next" id="pe-next" value="">
     <input type="hidden" name="opened" value="{{ opened }}">
   </form>
+  <script>
+    (function(){
+      var sel = document.querySelector('select[name="preset"]');
+      var box = document.getElementById('rhs'), note = document.getElementById('rhs-any');
+      if (!sel || !box || !note) return;
+      function show(){
+        var o = sel.options[sel.selectedIndex];
+        note.hidden = !(box.checked && o && o.getAttribute('data-start') === 'any');
+      }
+      sel.addEventListener('change', show);
+      box.addEventListener('change', show);
+      show();
+    })();
+  </script>
   <script>
     // Unsaved changes. The links to the writing page and the Wrap designer
     // (Customise above all, which builds from this book's saved details) save
