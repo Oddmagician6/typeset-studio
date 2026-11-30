@@ -23,6 +23,7 @@ import bookindex as _bookindex
 import ornaments as _orn
 
 from manuscript import page_map_key as _ms_page_map_key
+from manuscript import table_header_rows as _ms_table_header_rows
 from manuscript import (book_anchors as _ms_book_anchors, LINK_RE as _LINK_RE,
                         chapter_numbers as _ms_numbers,
                         map_block_texts as _ms_map_texts,
@@ -118,12 +119,18 @@ def _endnotes_xhtml(chapters, preset):
         return text
     _ms_map_texts(chapters, collect)
 
+    # an untitled chapter is named as its opener and the PDF's Notes page name
+    # it - the style's number format, its printed number - not by its place
+    # (`Chapter 2` for `Book 1` after an unnumbered prologue, 40.12)
+    nums = _ms_numbers(chapters)
+    num_fmt = (preset.get('chapter') or {}).get('number_format', 'Chapter {n}')
     for i, ch in enumerate(chapters, start=1):
         notes = ch.get('notes') or []
         if not notes:
             continue
         if em.get('group_by_chapter', True):
-            label = ch.get('title') or f'Chapter {i}'
+            label = ch.get('title') or (_num_label(num_fmt, nums[i - 1])
+                                        if nums[i - 1] is not None else f'Chapter {i}')
             body.append(f'  <h2 class="note-group">{_text_to_html(label)}</h2>')
         for note in notes:
             # a note citing a note links to that entry, here on the same page
@@ -283,7 +290,20 @@ def _apply_page_refs(chapters, meta, preset):
             closes = [a.start() for a in re.finditer('</a>', text)]
             text = _MS_PAGEREF_TAG_RE.sub(ref, text)
         return text
+    # the matter pages' page references read these (`_matter_pagerefs`)
+    _BUILD.ref_labels = labels
     return _ms_map_texts(out, render), hrefs
+
+
+def _matter_pagerefs(markup):
+    """A matter page's `{page: name}` as a chapter's is set: a link reading
+    the target's name, or "??". Stripped before, a foreword's "See page
+    {page: map}" read "See page ." (bug hunt 39.6)."""
+    labels = getattr(_BUILD, 'ref_labels', None) or {}
+    return _MS_PAGEREF_TAG_RE.sub(
+        lambda m: (f'<a href="#{m.group(1)}">'
+                   f'{html.escape(labels[m.group(1)], quote=False)}</a>'
+                   if m.group(1) in labels else '??'), markup)
 
 
 # The book's language (23.5): every book said it was English, so a French one
@@ -407,7 +427,7 @@ def _text_to_html(text):
     return html.escape(text or '', quote=False)
 
 
-def _md_emph_to_html(text, smartquotes=False):
+def _md_emph_to_html(text, smartquotes=False, pagerefs=False):
     """Convert raw author Markdown (links, emphasis, escapes) to HTML.
 
     For the places that render **raw author text** — the matter pages, the
@@ -420,9 +440,15 @@ def _md_emph_to_html(text, smartquotes=False):
     """
     # an index marker on a matter page has nowhere to point: it prints nothing,
     # and so do an anchor, a page reference and a note reference there
+    # - a matter page's page reference excepted (`pagerefs`, 39.6)
     for rx in (_MS_INDEX_SRC_RE, _MS_ANCHOR_SRC_RE, _MS_PAGE_SRC_RE, _MS_NOTE_REF_RE):
+        if rx is _MS_PAGE_SRC_RE and pagerefs:
+            continue
         text = re.sub(r'(?<!\\)' + rx.pattern, '', text)
-    return _markup_to_html(_ms_inline(text, bool(smartquotes)))
+    markup = _ms_inline(text, bool(smartquotes))
+    if pagerefs and '<pageref ' in markup:
+        markup = _matter_pagerefs(markup)
+    return _markup_to_html(markup)
 
 
 # ---------------------------------------------------------------- CSS
@@ -845,15 +871,17 @@ def _matter_xhtml(heading, text, css_class, style='body', smartquotes=True):
             md = '**' + name.strip() + '**'
             if bio.strip():
                 md += ' — ' + bio.strip()
-            body += f'  <p>{_md_emph_to_html(md, smartquotes)}</p>\n'
+            body += f'  <p>{_md_emph_to_html(md, smartquotes, pagerefs=True)}</p>\n'
             continue
-        body += f'  <p{cls}>{_md_emph_to_html(b, smartquotes)}</p>\n'
+        body += f'  <p{cls}>{_md_emph_to_html(b, smartquotes, pagerefs=True)}</p>\n'
     body += '</div>\n'
     return _xhtml(heading or 'Front Matter', body)
 
 
-def _figure_html(caption_paras, attrs, figures):
-    """<figure> for a ~~~ figure block. `figures` maps src -> in-zip href."""
+def _figure_html(caption_paras, attrs, figures, fig=None):
+    """<figure> for a ~~~ figure block. `figures` maps src -> in-zip href;
+    `fig` is the style's figure settings, for what the block doesn't say."""
+    fig = fig if isinstance(fig, dict) else {}
     src   = (attrs.get('src', '') or '').strip()
     href  = (figures or {}).get(src)
     # its own alt, else its caption's words; never the file name, which says
@@ -862,7 +890,11 @@ def _figure_html(caption_paras, attrs, figures):
     alt = (attrs.get('alt', '') or '').strip() or html.unescape(_strip_tags(
         ' '.join(t for _, t in caption_paras if t))).strip()
     alt   = html.escape(alt, quote=True)
-    width = (attrs.get('width', '') or '').strip()
+    # the block's own width and alignment, else the style's, as the PDF has
+    # them: the EPUB read the block alone, and a figure the style set at 30%
+    # on the right filled the measure, centred (bug hunt 40.11)
+    width = str(attrs.get('width', '') or fig.get('width', '') or '').strip()
+    align = str(attrs.get('align', '') or fig.get('align', '') or '').strip().lower()
     style = ''
     if width:
         try:                                     # fraction of the column, as a %
@@ -876,7 +908,9 @@ def _figure_html(caption_paras, attrs, figures):
         # a page of its own: its width is a limit, not a size. A fixed width
         # with the 92vh height cap squashed a tall portrait (bug hunt 35.12)
         style = style.replace('"width:', '"max-width:')
-    out = [f'  <figure class="{cls}">']
+    fstyle = (f' style="text-align:{align}"'
+              if align in ('left', 'right') and cls == 'figure' else '')
+    out = [f'  <figure class="{cls}"{fstyle}>']
     if href:
         out.append(f'    <img src="{href}" alt="{alt}"{style}/>')
     else:
@@ -939,6 +973,20 @@ def _render_pages(chapters, meta, preset, tmpdir):
 _TABLE_RULES = ('all', 'horizontal', 'header', 'none')
 
 
+def _table_shares(raw, cols):
+    """`widths="3,1,1"` as fractions of the table, one per column (a short
+    list repeats its last entry, as in the PDF), or None."""
+    raw = (raw or '').strip()
+    try:
+        shares = [max(0.0, float(v)) for v in re.split(r'[,\s]+', raw) if v]
+    except ValueError:
+        return None
+    if not shares or sum(shares) <= 0:
+        return None
+    shares = (shares + [shares[-1]] * cols)[:cols]
+    return [s / sum(shares) for s in shares]
+
+
 def _table_html(rows_paras, attrs, tm=None):
     """A `~~~ table` block as a real `<table>`.
 
@@ -950,21 +998,22 @@ def _table_html(rows_paras, attrs, tm=None):
     """
     tm = tm or {}
     rows = [text.split(_MS_CELL) for _, text in rows_paras if text is not None]
-    rows = [r for r in rows if any(c.strip() for c in r)]
-    if not rows:
+    rows = [r for r in rows if len(r) > 1 or any(c.strip() for c in r)]
+    if not any(c.strip() for r in rows for c in r):
         return []
     cols = max(len(r) for r in rows)
     rows = [r + [''] * (cols - len(r)) for r in rows]
 
-    header = str(attrs.get('header', 'yes')).strip().lower() not in ('no', 'false', '0')
-    header = header and len(rows) > 1
+    nhead = _ms_table_header_rows(attrs, len(rows))
+    header = nhead > 0
     aligns = [a.strip().lower() for a in (attrs.get('align', '') or '').split(',') if a.strip()]
     aligns = ((aligns + [aligns[-1]] * cols)[:cols] if aligns else ['left'] * cols)
 
     def cell(tag, text, col):
         style = (f' style="text-align:{aligns[col]}"'
                  if aligns[col] in ('right', 'center') else '')
-        return f'      <{tag}{style}>{_markup_to_html(text)}</{tag}>'
+        # an empty cell still holds its row open (a blank row is deliberate)
+        return f'      <{tag}{style}>{_markup_to_html(text) or "&#160;"}</{tag}>'
 
     rules = tm.get('rules', 'header')
     if rules not in _TABLE_RULES:
@@ -975,15 +1024,25 @@ def _table_html(rows_paras, attrs, tm=None):
     out = [f'  <table class="block-table rules-{rules} head-{head_cls}"{wstyle}>']
     caption = (attrs.get('caption', '') or '').strip()
     if caption:
-        out.append(f'    <caption>{_md_emph_to_html(caption)}</caption>')
+        # read at parse time with the chapter's text, so a note cited in it
+        # is numbered and linked (bug hunt 39.3)
+        out.append('    <caption>' + (_markup_to_html(attrs['_caption'])
+                                       if attrs.get('_caption') else
+                                       _md_emph_to_html(caption)) + '</caption>')
+    shares = _table_shares(attrs.get('widths', ''), cols)
+    if shares:
+        out.append('    <colgroup>')
+        out += [f'      <col style="width:{s * 100:.1f}%"/>' for s in shares]
+        out.append('    </colgroup>')
     body = rows
     if header:
         out.append('    <thead>')
-        out.append('    <tr>')
-        out += [cell('th', t, c) for c, t in enumerate(rows[0])]
-        out.append('    </tr>')
+        for head in rows[:nhead]:
+            out.append('    <tr>')
+            out += [cell('th', t, c) for c, t in enumerate(head)]
+            out.append('    </tr>')
         out.append('    </thead>')
-        body = rows[1:]
+        body = rows[nhead:]
     out.append('    <tbody>')
     for row in body:
         out.append('    <tr>')
@@ -1175,7 +1234,8 @@ def _chapter_xhtml(idx, chapter, preset, figures=None, number=None, art_href='',
             btype  = meta.get('_type', '')
             attrs  = {k: v for k, v in meta.items() if k != '_type'}
             if btype == 'figure':
-                lines.extend(_figure_html(val, attrs, figures))
+                lines.extend(_figure_html(val, attrs, figures,
+                                          (preset or {}).get('figure')))
                 no_indent_next = True
                 continue
             if btype == 'page':
@@ -2007,6 +2067,7 @@ def build_epub(manuscript, preset, out_path, meta):
             shutil.rmtree(d, ignore_errors=True)
         _BUILD.tmpdirs = []
         _BUILD.lang = 'en'
+        _BUILD.ref_labels = {}
 
 
 def _page_source(meta):

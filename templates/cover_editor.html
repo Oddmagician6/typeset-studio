@@ -250,8 +250,18 @@
       {% set ov = bg.get('overlay', {}) %}
       {% set pnl = c.get('panel', {}) %}
       {% set ems = c.get('emblems', []) %}
-      {% set em1 = ems[0] if ems|length > 0 else {} %}
-      {% set em2 = ems[1] if ems|length > 1 else {} %}
+      {# each in the field it was saved from (`field`); older templates by order #}
+      {% set ns_em = namespace(e1=None, e2=None) %}
+      {% for e in ems if e is mapping and e.get('field') in (1, 2) %}
+        {% if e.get('field') == 1 and ns_em.e1 is none %}{% set ns_em.e1 = e %}{% endif %}
+        {% if e.get('field') == 2 and ns_em.e2 is none %}{% set ns_em.e2 = e %}{% endif %}
+      {% endfor %}
+      {% set loose = [] %}
+      {% for e in ems if e is mapping and e.get('field') not in (1, 2) %}{% set _ = loose.append(e) %}{% endfor %}
+      {% if ns_em.e1 is none and loose %}{% set ns_em.e1 = loose.pop(0) %}{% endif %}
+      {% if ns_em.e2 is none and loose %}{% set ns_em.e2 = loose.pop(0) %}{% endif %}
+      {% set em1 = ns_em.e1 or {} %}
+      {% set em2 = ns_em.e2 or {} %}
 
       <fieldset>
         <legend>Layout &amp; background</legend>

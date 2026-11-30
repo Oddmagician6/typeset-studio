@@ -32,6 +32,7 @@ import matter as _matter
 import bookindex as _bookindex
 import ornaments as _orn
 from manuscript import page_map_key as _ms_page_map_key
+from manuscript import table_header_rows as _ms_table_header_rows
 from manuscript import (_inline as _ms_inline_raw, book_anchors as _ms_book_anchors,
                         chapter_numbers as _ms_numbers,
                         map_block_texts as _ms_map_texts,
@@ -101,6 +102,17 @@ def _num(v, default=0.0):
         return float(v)
     except (TypeError, ValueError):
         return default
+
+
+# The largest type a cover sets. The shrink-to-fit loops step down a point at
+# a time, and a size of 1e18 (accepted as a finite number) never moved: no
+# cover is taller than this, so nothing bigger can fit anyway.
+_MAX_TYPE = 1000.0
+
+
+def _type_cap(size):
+    """A cover type size the shrink-to-fit loops can walk down from."""
+    return min(size, _MAX_TYPE) if size == size else _MAX_TYPE
 
 
 def _cover_asset_path(name):
@@ -306,12 +318,26 @@ def decode_image(src):
     """Decode an image file (a path or a file object) all the way through,
     raising if it can't be, and return its format: Pillow's verify() reads
     only the header, so a JPEG cut off part way passed it. A JPEG is decoded
-    at an eighth of its size, which still reads every byte of it."""
+    at an eighth of its size, which still reads every byte of it.
+
+    load() alone skips what verify() checked (bug hunt 37.8): a PNG's chunk
+    checksums, IDAT's among them, are verified as well, and every frame of
+    an animated GIF/PNG/WebP is decoded, not just the first."""
+    start = src.tell() if hasattr(src, 'tell') else None
     with PILImage.open(src) as im:
-        if im.format == 'JPEG':
+        fmt = im.format
+        if fmt == 'JPEG':
             im.draft(im.mode, (max(1, im.size[0] // 8), max(1, im.size[1] // 8)))
         im.load()
-        return im.format
+        for i in range(1, getattr(im, 'n_frames', 1) or 1):
+            im.seek(i)
+            im.load()
+    if fmt == 'PNG':
+        if start is not None:
+            src.seek(start)
+        with PILImage.open(src) as im:
+            im.verify()
+    return fmt
 
 
 def picture_unreadable(path):
@@ -590,12 +616,21 @@ def _upright(path):
                 if deep:
                     # a 16-bit grey scan: ReportLab's RGB conversion clips
                     # every sample past 255, printing the midtones white
-                    # (bug hunt 35.1). Scale it down to 8 bits first.
+                    # (bug hunt 35.1). Scale it down to 8 bits first. The
+                    # range comes from the mode, not the samples: judged by
+                    # the brightest one, a dark scan that peaked at 255 went
+                    # through unscaled and printed near white (bug hunt 37.4).
+                    # 'I' and 'F' carry no depth; a PNG or 16-bit TIFF in
+                    # 'I' is 16-bit, anything brighter than that is 32-bit.
                     hi = out.getextrema()[1]
+                    if out.mode.startswith('I;16') or out.mode == 'I':
+                        top = 65535 if hi <= 65535 else hi
+                    else:
+                        top = 65535 if hi > 255 else 255
                     if out.mode != 'F':
                         out = out.convert('I')
-                    if hi > 255:
-                        out = out.point(lambda v: v * (255.0 / 65535))
+                    if top != 255:
+                        out = out.point(lambda v: v * (255.0 / top))
                     out = out.convert('L')
                 if out.mode == 'P' and 'transparency' in out.info:
                     # the turned copy is no longer a PNG to ReportLab, which then
@@ -1035,9 +1070,10 @@ def _paint_cover_panel(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     title_y = lay.get('title', tt.get('y', 0.585))
     title = (meta.get('title') or '').upper()
     last_y = yat(title_y)
-    tsize = tt.get('size', 40)
+    tsize = _num(tt.get('size', 40), 40)
     if not tsize or tsize <= 0:          # a template saved with a size of 0
         tt, tsize = dict(tt, size=40), 40
+    tsize = _type_cap(tsize)
     if title:
         maxw = inner_w - 0.4 * inch
         trk = tt.get('tracking', 0.6)
@@ -1216,7 +1252,7 @@ def _design_photographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     tt = tpl.get('title', {})
     title = (meta.get('title') or '').upper()
     title_y = y0 + h * _num(ph.get('title_y', 0.30), 0.30)
-    tsize = _num(ph.get('title_size', 52), 52)
+    tsize = _type_cap(_num(ph.get('title_size', 52), 52))
     trk = _num(tt.get('tracking', 1.0), 1.0)
     last_y = title_y
     if title:
@@ -1311,6 +1347,7 @@ def _fit_title_lines(text, font, size, max_w, tracking, min_size=16):
     Returns (lines, size). Shared by the type-forward design families."""
     if not text:
         return [], size
+    size = _type_cap(size)
     lines = _wrap_tracked(text, font, size, max_w, tracking)
     while size > min_size and any(
             stringWidth(ln, font, size) + tracking * max(len(ln) - 1, 0) > max_w
@@ -1329,6 +1366,7 @@ def _shrink_to_clear(title, font, size, max_w, tracking, min_size, bottom, floor
     `bottom(lines, size)` is where the cluster's lowest ink sits at that size.
     A title that already clears is returned unchanged. Returns (lines, size).
     """
+    size = _type_cap(size)
     lines = _wrap_tracked(title, font, size, max_w, tracking)
     while size > min_size and bottom(lines, size) < floor:
         size -= 1
@@ -2889,7 +2927,8 @@ _COL_EPS = 0.01
 
 def _heads(f):
     """Whether a flowable heads what follows it, and so can't end a column."""
-    return isinstance(f, HeadingPara) or bool(f.getKeepWithNext())
+    return (isinstance(f, HeadingPara) or bool(f.getKeepWithNext())
+            or bool(getattr(f, '_ts_heads', False)))
 
 
 def _keep_pos(whole, first):
@@ -3194,16 +3233,33 @@ def _split_initial(markup):
 
 class DropCap(Flowable):
     """Sunken drop cap: first lines set beside the initial, rest flows below."""
-    def __init__(self, text, body_style, cap_font, lines=3, marks=(), page_h=None):
+    def __init__(self, text, body_style, cap_font, lines=3, marks=(), page_h=None,
+                 split=None):
         super().__init__()
         self._page_h = page_h          # the text area's height: taller splits
         self.text, self.body, self.cap_font, self.lines = text, body_style, cap_font, lines
         self._marks = list(marks)      # its index and anchor markers, set at its top
-        self._cap, self._rest = _split_initial(text)
+        # `split`: (initial, rest) when the caller parted them (its links, 39.8)
+        self._cap, self._rest = split or _split_initial(text)
         self._rest = self._rest.lstrip()
 
     def wrap(self, availWidth, availHeight):
         leading = self.body.leading
+        # a cap sunk deeper than the text area holds lines can't be set on any
+        # page, and the build stopped (a 10-line cap at 45 pt leading in a
+        # 419 pt frame): it sinks as deep as the page allows
+        if not hasattr(self, '_want'):
+            self._want = max(1, int(_num(self.lines, 3)))
+        lines = self._want
+        if self._page_h and leading > 0:
+            lines = max(1, min(lines, int(self._page_h // leading)))
+        # nor so wide it takes more than half the column: the lines beside it
+        # were a letter wide, and in a narrow column (two-column Large Print)
+        # a broad initial reached across the gutter
+        while lines > 1 and stringWidth(self._cap, self.cap_font,
+                                        leading * lines * 0.92) > availWidth / 2.0:
+            lines -= 1
+        self.lines = lines
         self.cap_size = leading * self.lines * 0.92
         cw = stringWidth(self._cap, self.cap_font, self.cap_size)
         self.cap_w = cw + self.body.fontSize * 0.16
@@ -3395,6 +3451,7 @@ class BookDoc(BaseDocTemplate):
         self._fn_assign   = {}
         self._fn_flow     = {}
         self._fn_drawn    = set()   # notes actually set on a page
+        self._plated      = set()   # notes a bleed plate sets in its caption band
         self._index_hits  = []      # (marker key, page) as each index marker is set
         self._anchor_hits = {}      # link target -> the page it was first set on
         self._pos_hits    = {}      # (chapter, block) -> the page it was first set on
@@ -3759,6 +3816,19 @@ class BookDoc(BaseDocTemplate):
         if flowables and flowables[0] is not f:
             _keep_pos(f, flowables[0])          # split: the rest goes on
 
+    # A folio or running-head gap wider than its margin set every page number
+    # (or head) beyond the trim, off the page (bug hunt 40.5): the baseline
+    # stops 0.25" inside the trim - the printers' live area - or at the
+    # margin's own edge when the margin is narrower than that.
+    def _folio_y(self, fo):
+        y = self._bottom - _num(fo.get('gap'), 0.42) * inch
+        return max(y, min(self._bottom, 0.25 * inch))
+
+    def _head_y(self, rh):
+        y = self._ph - self._top + _num(rh.get('gap'), 0.28) * inch
+        cap = _num(rh.get('size'), 8.5) * 0.75
+        return min(y, max(self._ph - self._top, self._ph - 0.25 * inch - cap))
+
     def _draw_page_ornaments(self, canv, opener, text_left, tw):
         """The style's page furniture (#74 Phase 3b): a header bar under the
         running head (not on chapter openers, like the running head), a footer
@@ -3774,7 +3844,7 @@ class BookDoc(BaseDocTemplate):
         head = _orn.furniture(fu.get('header'), 'header')
         if head and not opener:
             h = tw / head['aspect']
-            rh_gap = self.preset['running_head']['gap'] * inch
+            rh_gap = self._head_y(self.preset['running_head']) - (self._ph - self._top)
             y = self._ph - self._top + rh_gap * 0.42 - h / 2
             _draw_ornament(canv, head['id'], text_left, y, tw, h, color=ink)
         foot = _orn.furniture(fu.get('footer'), 'footer')
@@ -3782,7 +3852,7 @@ class BookDoc(BaseDocTemplate):
             h = tw / foot['aspect']
             fo = self.preset['folio']
             if fo.get('show', True):
-                top_of_folio = self._bottom - fo['gap'] * inch + fo['size'] * 0.75
+                top_of_folio = self._folio_y(fo) + fo['size'] * 0.75
                 y = (self._bottom + top_of_folio) / 2 - h / 2
             else:
                 # no folio to sit above: the middle of the foot margin (the
@@ -3865,7 +3935,7 @@ class BookDoc(BaseDocTemplate):
 
         rh = p['running_head']
         if rh['show'] and not opener:
-            y = self._ph - self._top + rh['gap'] * inch
+            y = self._head_y(rh)
             canv.setFont(self.head_font, rh['size'])
             canv.setFillGray(0.2)
             txt = self._running_head(recto)
@@ -3877,7 +3947,7 @@ class BookDoc(BaseDocTemplate):
 
         fo = p['folio']
         if fo['show'] and not (opener and fo.get('hide_on_opener')):
-            y = self._bottom - fo['gap'] * inch
+            y = self._folio_y(fo)
             canv.setFont(self.head_font, fo['size'])
             canv.setFillGray(0.2)
             if fo['position'] == 'outer':
@@ -3984,7 +4054,7 @@ _NOTE_MARK_RE = re.compile(r'<note n="(\d+)" id="[\w\-]+"/>')
 # the rendered marker, with or without its link — a footnote's marker has no
 # anchor to point at, and the opening-paragraph fix has to catch both forms
 _NOTE_SUPER_RE = re.compile(
-    r'(?:<a href="#note-\d+-\d+">)?<super[^>]*>(\d+)</super>(?:</a>)?')
+    r'(?:<a href="#_ts-note-\d+-\d+">)?<super[^>]*>(\d+)</super>(?:</a>)?')
 
 
 def _esc_markup(text):
@@ -4080,6 +4150,35 @@ def _unicode_super(n, font_name):
     return ''.join(out)
 
 
+# not a measuring pass's note link (`tsfn://`): its note is a superscript
+# letter by now, its `</a>` gone with it, and `FnProbe` reports its page
+_LINK_OPEN_RE = re.compile(r'<a href="(?!tsfn://)[^"]*">')
+_LINK_O, _LINK_C = '', ''      # a link's start and end, as one character
+
+
+def _restore_links(parts, opens):
+    """Pieces of an opening paragraph with their links put back (`opens`, in
+    order, for each `_LINK_O`): a link a piece ends inside is closed there
+    and opened again at the start of the next, so each is whole markup."""
+    it, cur, out = iter(opens), None, []
+    for part in parts:
+        buf = [cur] if cur else []
+        for ch in part:
+            if ch == _LINK_O:
+                cur = next(it, '')
+                buf.append(cur)
+            elif ch == _LINK_C:
+                if cur:
+                    buf.append('</a>')
+                cur = None
+            else:
+                buf.append(ch)
+        if cur:
+            buf.append('</a>')
+        out.append(''.join(buf))
+    return out
+
+
 def _opening_para(text, st, preset, fonts, hyph=None):
     style = preset['chapter']['open_style']
     if style != 'none':
@@ -4087,38 +4186,60 @@ def _opening_para(text, st, preset, fonts, hyph=None):
         text = _NOTE_SUPER_RE.sub(
             lambda m: _unicode_super(m.group(1), fonts['regular']) or m.group(1),
             text)
-    plain = _plain(text)
+    # its links are kept through the plain-text step as two marks, put back
+    # (and closed and reopened where the initial or a lead-in parts one) by
+    # `_restore_links`: dropped with the other tags, a link in an opening
+    # paragraph printed its words but went nowhere (bug hunt 39.8)
+    opens = _LINK_OPEN_RE.findall(text) if style != 'none' else []
+    plain = _plain(_LINK_OPEN_RE.sub(_LINK_O, text).replace('</a>', _LINK_C)
+                   if opens else text)
     # the decorative openings set plain words, so the paragraph's index
     # markers are lifted out and report from just before it
     marks = ([IndexMark(_INDEX_DRAW_RE.findall(text))]
              if style != 'none' and '_ts_index' in text else [])
     if style != 'none' and '_ts_anchor' in text:      # link targets likewise
         marks.append(AnchorMark(_ANCHOR_DRAW_RE.findall(text)))
+    if style in ('dropcap', 'raised_initial'):
+        # the initial is drawn as plain letters: a link it opens starts again
+        # with the words after it
+        k = len(plain) - len(plain.lstrip(_LINK_O))
+        cap, rest = _split_initial(plain[k:])
+        rest = _restore_links([plain[:k] + rest], opens)[0]
+        # a link that was the initial alone is empty now; one that starts
+        # with a space has it moved out in front, where lstrip finds it
+        rest = re.sub(r'^(<a href="[^"]*">)(\s+)', r'\2\1',
+                      re.sub(r'<a href="[^"]*"></a>', '', rest))
     if style == 'dropcap':
-        plain_h = _hyphenate_markup(plain, hyph) if hyph else plain
+        rest = _hyphenate_markup(rest, hyph) if hyph else rest
         # a drop cap can't split, so it sets its own markers: when it moves
         # on to the next page or column they go with it, not stay behind
         trim, mar = preset['trim'], preset['margins']
-        return [DropCap(plain_h, st['first'], fonts.get('bold', fonts['regular']),
+        return [DropCap(cap + rest, st['first'], fonts.get('bold', fonts['regular']),
                         lines=preset['chapter'].get('dropcap_lines', 3), marks=marks,
-                        page_h=(trim['h'] - mar['top'] - mar['bottom']) * inch)]
+                        page_h=(trim['h'] - mar['top'] - mar['bottom']) * inch,
+                        split=(cap, rest))]
     # The two that set a paragraph carry the markers in its first line: as
     # flowables of their own in front of it they drew on the opener page even
     # when the paragraph moved on to the next one, and the index and any page
     # reference read the old page.
     tags = ''.join(_MARKER_TAGS_RE.findall(text))
     if style == 'raised_initial':
-        cap, rest = _split_initial(plain)
         rest = _hyphenate_markup(rest, hyph) if hyph else rest
         return [RaisedInitial(cap, tags + rest.lstrip(), st['first'], fonts['regular'],
                               word_gap=rest[:1].isspace())]
     if style == 'smallcaps_leadin':
         words = plain.split(' ')
-        n     = preset['chapter'].get('leadin_words', 4)
+        # a style file may say 4.0: a float can't slice the words (40.3)
+        n     = max(0, int(_num(preset['chapter'].get('leadin_words', 4), 4)))
         lead, rest = ' '.join(words[:n]), ' '.join(words[n:])
+        lead, rest = _restore_links([lead, rest], opens)
         big   = int(st['first'].fontSize * 1.05)
         rest  = _hyphenate_markup(rest, hyph) if hyph else rest
-        return [Paragraph(f'{tags}<font size="{big}">{_upper_text(lead, st["first"].fontName)}'
+        # capitals between the tags only: a link's target keeps its case
+        lead = re.sub(r'(^|>)([^<]+)',
+                      lambda m: m.group(1) + _upper_text(m.group(2), st['first'].fontName),
+                      lead)
+        return [Paragraph(f'{tags}<font size="{big}">{lead}'
                           f'</font> {rest}', st['first'])]
     text_h = _hyphenate_markup(text, hyph) if hyph else text
     return [Paragraph(text_h, st['first'])]
@@ -4287,11 +4408,49 @@ def _render_journal_block(block_paras, attrs, db, fonts, st, avail_w, hyph,
     return out
 
 
+class _CaptionRoom(Flowable):
+    """Before a table's caption: a page (frame) break unless the caption, the
+    repeating header and the first body row fit in the room left.
+
+    `keepWithNext` on the caption did this job by keeping the caption with the
+    *whole* table, so a long table that could start here moved to the next page
+    as soon as it had a caption (bug hunt 38.8). Inside a column run it wraps
+    with unlimited room and does nothing: the run keeps the caption (which it
+    treats as a heading) with what follows itself."""
+    locChanger = 1
+
+    def __init__(self, cap, tbl):
+        super().__init__()
+        self._cap, self._tbl = cap, tbl
+
+    def wrap(self, aw, ah):
+        try:
+            need = self._cap.wrap(aw, ah)[1] + self._cap.getSpaceAfter()
+            self._tbl.wrap(aw, ah)
+            first = min(len(self._tbl._rowHeights), (self._tbl.repeatRows or 0) + 1)
+            need += sum(self._tbl._rowHeights[:first])
+        except Exception:
+            need = 0
+        if ah < need:
+            f = self._doctemplateAttr('frame')
+            if f and not getattr(f, '_atTop', 0):
+                from reportlab.platypus.doctemplate import FrameBreak
+                f.add_generated_content(FrameBreak)
+        return 0, 0
+
+    def draw(self):
+        pass
+
+
 class _TallRowTable(Table):
     """A table that splits between rows, as ever, and inside a row only when it
     must: a row refused once and refused again with as much room (a fresh page)
     is taller than any page, and used to abort the build. Rows that merely
-    don't fit at a page's foot still go over whole."""
+    don't fit at a page's foot still go over whole.
+
+    A repeating header so tall that no body row fits beneath it on a fresh page
+    can't repeat at all: the table then splits as if the header didn't repeat
+    (it prints once, at the start) rather than abort the build."""
     _ts_refused = None
 
     def split(self, availWidth, availHeight):
@@ -4299,13 +4458,18 @@ class _TallRowTable(Table):
         if parts:
             return parts
         if self._ts_refused is not None and availHeight >= self._ts_refused - 0.5:
-            self.splitInRow = 1
-            parts = Table.split(self, availWidth, availHeight)
-            self.splitInRow = 0
-            for p in parts:
-                p.splitInRow = 0
-            if parts:
-                return parts
+            repeat = self.repeatRows
+            tries = [(repeat, 1)] + ([(0, 0), (0, 1)] if repeat else [])
+            for rows, in_row in tries:
+                self.repeatRows, self.splitInRow = rows, in_row
+                try:
+                    parts = Table.split(self, availWidth, availHeight)
+                finally:
+                    self.repeatRows, self.splitInRow = repeat, 0
+                for p in parts:
+                    p.splitInRow = 0
+                if parts:
+                    return parts
         self._ts_refused = availHeight
         return []
 
@@ -4562,7 +4726,9 @@ def _note_figure_dpi(canv, path, label, w, h):
     px = _print_px(path)
     if not px:
         return
-    dpi = int(round(min(px[0] / (w / 72.0), px[1] / (h / 72.0))))
+    # kept unrounded until the cutoff is applied: rounded first, 199.5 dpi
+    # passed as 200 (bug hunt 37.13)
+    dpi = min(px[0] / (w / 72.0), px[1] / (h / 72.0))
     if label not in res or dpi < res[label][0]:
         res[label] = (dpi, px)
 
@@ -4687,10 +4853,17 @@ class BleedPlate(Flowable):
             c.drawCentredString(bx + bw / 2.0, by + bh / 2.0,
                                 f'missing image: {self.label}'[:90])
         c.restoreState()
-        if not self.caption:
+        notes = self._notes(doc)
+        if not self.caption and not notes:
             return
         sizes = [p.wrap(self.width, self.height) for p in self.caption]
         total = sum(h + p.style.spaceBefore for p, (_, h) in zip(self.caption, sizes))
+        em = getattr(doc, 'preset', {}).get('endnotes', {}) if notes else {}
+        note_gap = em.get('foot_gap', 10.0) if self.caption else 0.0
+        note_sizes = [fl.wrap(self.width, self.height) for _, fl in notes]
+        if notes:
+            total += note_gap + sum(h + fl.style.spaceAfter
+                                    for (_, fl), (_, h) in zip(notes, note_sizes))
         if total > self.height:
             # drawn up from the foot, its opening lines would run off the page
             raise DoesNotFit(
@@ -4706,6 +4879,39 @@ class BleedPlate(Flowable):
         for p, (_, h) in zip(self.caption, sizes):
             y -= p.style.spaceBefore + h
             p.drawOn(c, 0, y)
+        if notes:
+            y -= note_gap
+            if self.caption and em.get('foot_rule', True):
+                c.saveState()
+                c.setStrokeGray(0.45)
+                c.setLineWidth(0.5)
+                c.line(0, y + note_gap / 2.0,
+                       self.width * em.get('foot_rule_width', 0.3), y + note_gap / 2.0)
+                c.restoreState()
+            for (key, fl), (_, h) in zip(notes, note_sizes):
+                y -= h
+                fl.drawOn(c, 0, y)
+                y -= fl.style.spaceAfter
+                doc._fn_drawn.add(key)
+
+    def _notes(self, doc):
+        """The footnotes its caption cites, as [(key, flowable)], set in its
+        own caption band: the page is the picture's, so the foot of the page
+        has none for them, and they went to the next page of text, away from
+        their citation (bug hunt 39.5). A measuring pass learns their keys
+        here (`_plated`), so the footnote plan leaves them out."""
+        if not isinstance(doc, BookDoc) or not self.caption:
+            return []
+        keys = []
+        for p in self.caption:
+            text = getattr(p, 'text', '') or ''
+            found = [(int(a), int(b)) for a, b in re.findall(
+                r'{}(\d+)-(\d+)'.format(re.escape(_FN_SCHEME)), text)]
+            if not found and getattr(self, 'fn_ch', None) is not None:
+                found = [(self.fn_ch, int(n)) for n in _NOTE_SUPER_RE.findall(text)]
+            keys += [k for k in found if k not in keys]
+        doc._plated.update(keys)
+        return [(k, doc._fn_flow[k]) for k in keys if k in doc._fn_flow]
 
 
 # Designed pages (#74 Phase 6b): `~~~ page src="handout-1" side="right"` puts
@@ -4984,19 +5190,34 @@ def _render_list_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=None
     except (TypeError, ValueError):
         n = 1
 
+    labels = [_num_label(lm.get('number_format', '{n}.'), n + i) if numbered else bullet
+              for i in range(len(block_paras))]
+    # every item's text starts at the same edge as its wrapped lines: the hang
+    # widens to the widest marker plus two spaces (so 99 and 100 line up), and
+    # each marker is padded out to exactly that
+    face = fonts['regular']
+    nbsp = stringWidth(' ', face, size) or size * 0.25
+    widths = [stringWidth(lb, face, size) for lb in labels]
+    hang = max([hang] + [w + 2 * nbsp for w in widths])
+
+    def pad(w):
+        whole = int(w // nbsp)
+        part = w - whole * nbsp
+        out = f'<font size="{size}">' + '&#160;' * whole + '</font>' if whole else ''
+        if part > 0.01:
+            out += f'<font size="{size * part / nbsp:.3f}">&#160;</font>'
+        return out
+
     item_style = ParagraphStyle(
-        'listitem', parent=st['body'], fontName=fonts['regular'],
+        'listitem', parent=st['body'], fontName=face,
         fontSize=size, leading=lead, alignment=TA_LEFT,
         leftIndent=indent + hang, firstLineIndent=-hang,
         spaceBefore=0, spaceAfter=gap,
     )
     out = [Spacer(1, space)]
     for i, (_, text) in enumerate(block_paras):
-        marker = _esc_markup(_num_label(lm.get('number_format', '{n}.'), n + i)
-                             if numbered else bullet)
         body = _hyphenate_markup(text, hyph) if hyph else text
-        # a real tab would need tabstops; a fixed-width space keeps it simple
-        out.append(Paragraph(f'{marker}<font size="{size}">&#160;&#160;</font>{body}',
+        out.append(Paragraph(f'{_esc_markup(labels[i])}{pad(hang - widths[i])}{body}',
                              item_style))
     out.append(Spacer(1, space - gap if space > gap else 0))
     return out
@@ -5078,8 +5299,10 @@ def _table_rows(block_paras):
     empty cell.
     """
     rows = [text.split(_MS_CELL) for _, text in block_paras if text is not None]
-    rows = [r for r in rows if any(c.strip() for c in r)]
-    if not rows:
+    # a row of empty cells (` | | `) is a deliberate blank row; only a row
+    # with no cells at all is nothing (bug hunt 38.10)
+    rows = [r for r in rows if len(r) > 1 or any(c.strip() for c in r)]
+    if not any(c.strip() for r in rows for c in r):
         return []
     cols = max(len(r) for r in rows)
     return [r + [''] * (cols - len(r)) for r in rows]
@@ -5142,6 +5365,30 @@ def _word_widths(runs, size):
     return out
 
 
+def _floor_widths(widths, target_w, floor):
+    """Widths raised to at least `floor` each (the padding and one em: a
+    column narrower than its own padding aborts the build), the excess taken
+    from the wider columns in proportion, still summing to target_w."""
+    cols = len(widths)
+    if not cols:
+        return widths
+    if floor * cols >= target_w:
+        return [target_w / cols] * cols
+    out = list(widths)
+    for _ in range(cols):
+        low = [c for c in range(cols) if out[c] < floor - 1e-6]
+        if not low:
+            break
+        for c in low:
+            out[c] = floor
+        rest = [c for c in range(cols) if c not in low and out[c] > floor]
+        over = sum(out) - target_w
+        room = sum(out[c] - floor for c in rest) or 1.0
+        for c in rest:
+            out[c] -= over * (out[c] - floor) / room
+    return out
+
+
 def _table_widths(measured, attrs, target_w, size, pad):
     """Column widths in points, summing to target_w.
 
@@ -5167,7 +5414,8 @@ def _table_widths(measured, attrs, target_w, size, pad):
             shares = []
         if shares and sum(shares) > 0:
             shares = (shares + [shares[-1]] * cols)[:cols]
-            return [target_w * s / sum(shares) for s in shares]
+            return _floor_widths([target_w * s / sum(shares) for s in shares],
+                                 target_w, pad + size)
 
     nat, minw = [], []
     for c in range(cols):
@@ -5182,7 +5430,7 @@ def _table_widths(measured, attrs, target_w, size, pad):
     total_nat = sum(nat) or 1.0
     # everything fits unwrapped (or nothing can): share the measure out by need
     if total_nat <= target_w or sum(minw) >= target_w:
-        return [target_w * n / total_nat for n in nat]
+        return _floor_widths([target_w * n / total_nat for n in nat], target_w, pad + size)
 
     slack = target_w - sum(minw)
     extra = [max(0.0, nat[c] - minw[c]) for c in range(cols)]
@@ -5213,8 +5461,8 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
         return []
     cols = len(rows[0])
 
-    header = str(attrs.get('header', 'yes')).strip().lower() not in ('no', 'false', '0')
-    header = header and len(rows) > 1
+    nhead = _ms_table_header_rows(attrs, len(rows))
+    header = nhead > 0
 
     # per-column alignment; a short list repeats its last entry
     aligns = [a.strip().lower() for a in (attrs.get('align', '') or '').split(',') if a.strip()]
@@ -5238,9 +5486,9 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
     # each cell as runs of (text, face): a **bold** word in a body cell is
     # set in the bold file, and measured in the regular one it split across
     # two lines in a column that had room for it
-    measured = [[_markup_runs(cell_text(t, header and r == 0), fonts,
-                              bold=header and r == 0 and hstyle_name == 'bold',
-                              italic=header and r == 0 and hstyle_name == 'italic')
+    measured = [[_markup_runs(cell_text(t, r < nhead), fonts,
+                              bold=r < nhead and hstyle_name == 'bold',
+                              italic=r < nhead and hstyle_name == 'italic')
                  for t in row]
                 for r, row in enumerate(rows)]
 
@@ -5259,7 +5507,7 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
 
     data = []
     for r, row in enumerate(rows):
-        is_head = header and r == 0
+        is_head = r < nhead
         line = []
         for c, text in enumerate(row):
             body = cell_text(text, is_head)
@@ -5269,7 +5517,7 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
             line.append(cls(body, cell_style(c, is_head)))
         data.append(line)
 
-    tbl = _TallRowTable(data, colWidths=widths, repeatRows=1 if header else 0,
+    tbl = _TallRowTable(data, colWidths=widths, repeatRows=nhead,
                 hAlign=tm.get('align', 'CENTER').upper())
     style = [
         ('VALIGN',        (0, 0), (-1, -1), 'TOP'),
@@ -5288,7 +5536,7 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
     elif rules != 'none':                       # 'header' — the book default
         style.append(('LINEABOVE', (0, 0), (-1, 0), rule_w * 1.6, ink))
         if header:
-            style.append(('LINEBELOW', (0, 0), (-1, 0), rule_w, ink))
+            style.append(('LINEBELOW', (0, nhead - 1), (-1, nhead - 1), rule_w, ink))
         style.append(('LINEBELOW', (0, -1), (-1, -1), rule_w * 1.6, ink))
     tbl.setStyle(TableStyle(style))
 
@@ -5306,11 +5554,14 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
             alignment=_ALIGN_MAP.get(tm.get('caption_align', 'center'), TA_CENTER),
             spaceBefore=0, spaceAfter=tm.get('caption_gap', 5.0),
         )
-        cap = Paragraph(_ms_inline(caption, False), cap_style)
+        # read at parse time, so its notes, anchors and page references were
+        # set with the chapter's (39.3)
+        cap = Paragraph(attrs['_caption'] if attrs.get('_caption')
+                        else _ms_inline(caption, False), cap_style)
         # keep the caption with the table's first rows; never KeepTogether the
-        # whole table, which must be free to split across pages
-        cap.keepWithNext = True
-        out.append(cap)
+        # whole table (keepWithNext does), which must be free to split
+        cap._ts_heads = True
+        out += [_CaptionRoom(cap, tbl), cap]
     out += [tbl, Spacer(1, space)]
     return out
 
@@ -5951,7 +6202,10 @@ def _render_doc_block(block_paras, preset, fonts, st, avail_w, hyph=None, block_
 
 
 def _note_anchor(ch_idx, n):
-    return f'note-{ch_idx}-{n}'
+    # a name no `{#name}` can spell (those start with a letter or digit): an
+    # author's `{#note-1-1}` was taken over by the Notes page's entry, and a
+    # link to it jumped there (bug hunt 39.7)
+    return f'_ts-note-{ch_idx}-{n}'
 
 
 def _note_text_markers(text, ch_idx, size, link):
@@ -5972,15 +6226,21 @@ def _note_text_markers(text, ch_idx, size, link):
 _FN_SCHEME = 'tsfn://'          # measuring-pass marker; never reaches a real build
 
 
+FOOTNOTE_DEFAULTS = {'line_leading': 1.25, 'indent': 0.22, 'entry_gap': 2.0}
+
+
 def _footnote_style(preset, fonts, st):
     em   = preset.get('endnotes', {})
     size = em.get('font_size', 0) or (st['body'].fontSize - 2.0)
     return ParagraphStyle(
         'footnote', parent=st['body'], fontName=fonts['regular'],
-        fontSize=size, leading=size * em.get('line_leading', 1.25),
-        leftIndent=em.get('indent', 0.22) * inch,
-        firstLineIndent=-em.get('indent', 0.22) * inch,
-        alignment=TA_LEFT, spaceBefore=0, spaceAfter=em.get('entry_gap', 2.0))
+        # footnotes set tighter than the Notes page when the style doesn't say;
+        # the style editor shows these for a style with notes at the foot (40.10)
+        fontSize=size, leading=size * em.get('line_leading', FOOTNOTE_DEFAULTS['line_leading']),
+        leftIndent=em.get('indent', FOOTNOTE_DEFAULTS['indent']) * inch,
+        firstLineIndent=-em.get('indent', FOOTNOTE_DEFAULTS['indent']) * inch,
+        alignment=TA_LEFT, spaceBefore=0,
+        spaceAfter=em.get('entry_gap', FOOTNOTE_DEFAULTS['entry_gap']))
 
 
 def _footnote_flowables(chapters, preset, fonts, st):
@@ -6375,6 +6635,14 @@ def _after_first_word(tag, markup, start=0):
             j = markup.find('>', i)
             if j < 0:
                 break
+            if re.match(r'<(?:br|cell)\b', markup[i:j + 1], re.I):
+                # a line break ends the word, and the line: an anchor at a
+                # verse line's end went on past it, to the next line's first
+                # word - and to the next page when that started one (bug hunt
+                # 37.5). Before the break it stays on its own line. A table
+                # cell's edge likewise: `point{#x} | Harbor` put the anchor
+                # after "Harbor", in the next cell (39.12).
+                return markup[:i] + tag + markup[i:]
             i = j + 1
             continue
         if ch in _WORD_SPACE:
@@ -6516,7 +6784,8 @@ def _index_run(flowables, preset):
     return ColumnRun(flowables, gap, rule=False, balance=True)
 
 
-def _matter_page(heading, text, fonts, st, smartquotes, style='body', unlink=None):
+def _matter_page(heading, text, fonts, st, smartquotes, style='body', unlink=None,
+                 pageref=None):
     """Flowables for one front/back matter page. Caller handles page breaks.
 
     `unlink` drops in-book links with no destination, exactly as the chapters get
@@ -6524,6 +6793,9 @@ def _matter_page(heading, text, fonts, st, smartquotes, style='body', unlink=Non
     page listing `[The Salt Road](#the-salt-road)` is the common case — and an
     anchor left stale by a renamed chapter is fatal to ReportLab, so it has to be
     caught here as well or the whole PDF dies on the front matter.
+
+    `pageref` prints a `{page: name}` (see `_build_story`): a foreword's "See
+    page {page: map}" printed "See page ." (bug hunt 39.6).
     """
     # paragraphs as matter.blocks splits them, for the EPUB too
     blocks = _matter.blocks(text, style)
@@ -6532,7 +6804,10 @@ def _matter_page(heading, text, fonts, st, smartquotes, style='body', unlink=Non
     heading = _esc_markup(heading or '')
 
     def _md(s):
-        markup = _ms_inline(s, smartquotes)
+        markup = _ms_inline_raw(s, smartquotes)
+        if pageref and '<pageref ' in markup:
+            markup = pageref(markup)
+        markup = _ms_strip_index(markup)
         return unlink(markup) if unlink else markup
 
     out = [BlankMarker()]
@@ -6640,6 +6915,13 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
     manuscript = dict(manuscript)
     targets = _ms_targets(manuscript['chapters'])
     manuscript['chapters'] = _apply_page_refs(manuscript['chapters'], targets, refs, meta)
+
+    def matter_pageref(markup):
+        # a matter page's `{page: name}`, printed as a chapter's is (39.6)
+        return _MS_PAGEREF_TAG_RE.sub(
+            lambda m: (f'<a href="#{m.group(1)}">'
+                       f'{(refs or {}).get(m.group(1)) or _REF_PLACEHOLDER}</a>'
+                       if m.group(1) in targets['where'] else '??'), markup)
     manuscript['chapters'] = _apply_note_markers(manuscript['chapters'], preset,
                                                  measure=fn_measure)
     manuscript['chapters'], ix_marks = _apply_index_markers(manuscript['chapters'], meta)
@@ -6734,7 +7016,7 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
         story.extend(_matter_page(_matter.heading(_sec, meta.get('author', '')),
                                   meta[_sec['key']].strip(),
                                   fonts, st, sq, _sec['style'],
-                                  unlink=matter_unlink))
+                                  unlink=matter_unlink, pageref=matter_pageref))
 
     # ---- body ----
     c  = preset['chapter']
@@ -6763,15 +7045,28 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
             elif need_break:
                 story.append(PageBreak())
             story.append(BlankMarker())   # suppress folio/running-head on divider
-            sink_pts = pd.get('sink', 0.38) * text_h
-            story.append(Spacer(1, sink_pts))
+            heads = []
             if pd.get('show_number', True):
                 label = _num_label(pd.get('number_format', 'Part {n}'), ch_part_num)
-                story.append(Paragraph(_esc_markup(label), st['part_num']))
-                story.append(Spacer(1, 0.15 * inch))
+                heads.append(Paragraph(_esc_markup(label), st['part_num']))
+                heads.append(Spacer(1, 0.15 * inch))
             if ch_part.get('title'):
                 # titles are plain text: `The <Tide>` prints as written
-                story.append(Paragraph(_esc_markup(ch_part['title']), st['part_title']))
+                heads.append(Paragraph(_esc_markup(ch_part['title']), st['part_title']))
+            # as with a chapter opener, the sink leaves room for the number and
+            # title under it: a sink near 1 left the divider page blank and set
+            # them on the next one (bug hunt 40.4)
+            need = 0.0
+            for f in heads:
+                try:
+                    need += (f.wrap(avail_w, text_h)[1] + f.getSpaceBefore()
+                             + f.getSpaceAfter())
+                except Exception:
+                    pass
+            sink_pts = max(0.0, _num(pd.get('sink', 0.38), 0.38)) * text_h
+            sink_pts = max(0.0, min(sink_pts, text_h - need - 2.0))
+            story.append(Spacer(1, sink_pts))
+            story.extend(heads)
             story.append(OutlineMarker(_esc_markup(
                 ch_part.get('title') or _num_label(pd.get('number_format', 'Part {n}'),
                                                    ch_part_num))))
@@ -6924,9 +7219,12 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
                 if not opened:
                     opened = True
                 blk_meta = block[2] if len(block) > 2 else {}
-                story.extend(_pos_flows(
-                    _render_doc_block(val, preset, fonts, st, avail_w,
-                                      hyph=hyph, block_meta=blk_meta), idx, bi))
+                flows = _render_doc_block(val, preset, fonts, st, avail_w,
+                                          hyph=hyph, block_meta=blk_meta)
+                for fl in flows:
+                    if isinstance(fl, BleedPlate):
+                        fl.fn_ch = idx      # whose notes its caption cites (39.5)
+                story.extend(_pos_flows(flows, idx, bi))
                 flush_next = True
             else:
                 if not opened:
@@ -6986,7 +7284,7 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
         story.extend(_matter_page(_matter.heading(_sec, _author),
                                   meta[_sec['key']].strip(),
                                   fonts, st, sq, _sec['style'],
-                                  unlink=matter_unlink))
+                                  unlink=matter_unlink, pageref=matter_pageref))
 
     # The index closes the book: nothing follows it, so its own length moves
     # no page it lists.
@@ -7106,6 +7404,22 @@ def _notes_not_drawn(flow, drawn):
     return [key for key in flow if len(key) == 2 and key not in seen]
 
 
+def _pages_of_cited_notes(pages, chapters):
+    """A note cited only from inside another ("See also [^b].") goes on the
+    citing note's page, straight after it. Only the body's references are
+    links a measuring pass can find, so it had no page: its number printed
+    in the first note, its text nowhere, and preflight blamed a lack of
+    pages (bug hunt 39.4). Notes are numbered in that order already (a
+    cited one after its citer), so one pass in number order follows chains."""
+    for i, ch in enumerate(chapters, start=1):
+        for note in ch.get('notes') or []:
+            at = pages.get((i, note['n']))
+            if at is None:
+                continue
+            for m in _NOTE_MARK_RE.finditer(note.get('text') or ''):
+                pages.setdefault((i, int(m.group(1))), at)
+
+
 def _resolve_footnotes(build, chapters, preset, fonts, st, avail_w, text_h,
                        passes=3, probe=None):
     """Work out what to keep free at the foot of each page, and what goes there.
@@ -7133,7 +7447,16 @@ def _resolve_footnotes(build, chapters, preset, fonts, st, avail_w, text_h,
             if probe:
                 # opening paragraphs report themselves; links cover the rest
                 for key, page in probe.items():
-                    pages.setdefault(key, page)
+                    if isinstance(key, tuple) and key in pages:
+                        # the note goes with its first citation: the same
+                        # note cited again pages later had the later link
+                        # win over the opener's earlier page (bug hunt 39.2)
+                        pages[key] = min(pages[key], page)
+                    else:
+                        pages.setdefault(key, page)
+            for key in pages.pop('#plated', None) or ():
+                pages.pop(key, None)        # set on the plate itself (39.5)
+            _pages_of_cited_notes(pages, chapters)
         finally:
             try:
                 os.remove(tmp)
@@ -7423,17 +7746,26 @@ _UPRIGHT_CACHE = {}
 
 
 def _upright_cached(path):
-    """`_upright(path)`, kept for the file as it is now: a page background is
-    painted on every page, and a turned photo was decoded afresh for each."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return path
+    """(drawable, width, height) for a page background, kept for the file as
+    it is now: it is painted on every page, and a turned photo was decoded
+    afresh for each. An upright JPEG goes as its path, which ReportLab keys by
+    name (it has no transparency to keep); anything else as one ImageReader,
+    so its pixels are decoded once - a fresh reader per page decoded and
+    hashed a full-size picture on every page of the book (bug hunt 37.7)."""
+    from reportlab.lib.utils import ImageReader
+    st = os.stat(path)
     key = (path, st.st_mtime_ns, st.st_size)
     if key not in _UPRIGHT_CACHE:
         if len(_UPRIGHT_CACHE) >= 4:
             _UPRIGHT_CACHE.clear()
-        _UPRIGHT_CACHE[key] = _upright(path)
+        src = _upright(path)
+        ir = ImageReader(src)
+        iw, ih = ir.getSize()
+        jpeg = False
+        if isinstance(src, str):
+            with open(src, 'rb') as f:
+                jpeg = f.read(3) == bytes((0xFF, 0xD8, 0xFF))
+        _UPRIGHT_CACHE[key] = (src if jpeg else ir, iw, ih)
     return _UPRIGHT_CACHE[key]
 
 
@@ -7454,17 +7786,26 @@ def paint_background(canv, bg, x, y, pw, ph):
         canv.rect(x, y, pw, ph, stroke=0, fill=1)
     if bg['path']:
         try:
-            from reportlab.lib.utils import ImageReader
             # upright, and its transparency kept: a phone photo printed
             # on its side and a PNG's clear pixels painted over the page
             # colour (bug hunt 35.5)
-            ir = ImageReader(_upright_cached(bg['path']))
-            iw, ih = ir.getSize()
+            ir, iw, ih = _upright_cached(bg['path'])
             s = max(pw / iw, ph / ih)
             w, h = iw * s, ih * s
             canv.setFillAlpha(bg['opacity'])
-            canv.drawImage(ir, x + (pw - w) / 2, y + (ph - h) / 2,
-                           width=w, height=h, mask='auto')
+            # drawn once into a form the pages share: ReportLab hashes every
+            # pixel of a reader to find its image again, which on a long book
+            # was a full-size picture hashed per page (bug hunt 37.7)
+            form = 'tsbg%x_%d_%d' % (abs(hash((bg['path'], id(ir)))),
+                                     round(pw * 100), round(ph * 100))
+            if not canv.hasForm(form):
+                canv.beginForm(form, (pw - w) / 2, (ph - h) / 2,
+                               (pw + w) / 2, (ph + h) / 2)
+                canv.drawImage(ir, (pw - w) / 2, (ph - h) / 2,
+                               width=w, height=h, mask='auto')
+                canv.endForm()
+            canv.translate(x, y)
+            canv.doForm(form)
         except Exception:
             pass        # an unreadable picture: the page colour alone
     canv.restoreState()
@@ -7473,6 +7814,16 @@ def paint_background(canv, bg, x, y, pw, ph):
 def page_background_src(preset):
     """The picture a style lays under its screen pages, or ''."""
     return str(_section(preset, 'page_background').get('image') or '').strip()
+
+
+def page_background_missing(preset):
+    """The style's page-background picture when it is gone or unreadable (the
+    pages are then set without it), else ''. The parchment is made on use."""
+    src = page_background_src(preset)
+    if not src or src == PARCHMENT:
+        return ''
+    path = _figure_asset_path(src)
+    return src if not path or picture_unreadable(path) else ''
 
 
 def page_background(preset):
@@ -7946,6 +8297,14 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
 
     # page references (#74 Phase 5b): what the last pass found, for the next
     has_refs, dead_refs = _page_refs_wanted(manuscript['chapters'], meta)
+    # the Book settings' matter pages print page references too (39.6)
+    _m_known = _ms_targets(manuscript['chapters'])['where']
+    for _sec in _matter.present(meta):
+        for _m in _MS_PAGEREF_TAG_RE.finditer(_ms_inline_raw(meta[_sec['key']], False)):
+            if _m.group(1) in _m_known:
+                has_refs = True
+            else:
+                dead_refs.append('#' + _m.group(1))
     found_refs = {'refs': None}
 
     def _refs_of(doc):
@@ -7973,6 +8332,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
             d._fn_reserve, d._fn_assign = reserve, assign
             d.build(story)
             probe['#noteless'] = d._noteless
+            probe['#plated'] = set(d._plated)
             return tmp
         found_reserve, found_assign, homeless, pieces = _resolve_footnotes(
             _measure, manuscript['chapters'], preset, fonts, st, avail_w, text_h,
@@ -8121,16 +8481,15 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         # blocks whose closing ~~~ is missing: [(line, type)] (closed at the
         # next opening fence or chapter heading, or the end of the book)
         'blocks_unclosed': list(manuscript.get('blocks_unclosed') or []),
+        # notes defined twice / never defined / never cited, and anchors
+        # written twice (39.1, 39.9, 39.13); the page references' own row is
+        # `dead_links`
+        'ref_issues':     dict(manuscript.get('ref_issues') or {}, pagerefs=[]),
         'scene_image_missing': scene_image_missing(preset),
         # a page background printed only with bleed (or on screen): its
         # picture gone or unreadable leaves the colour, or white, unannounced
         'page_background_missing': (
-            page_background_src(preset)
-            if (bleed_on or screen) and page_background_src(preset)
-            and page_background_src(preset) != PARCHMENT
-            and (not _figure_asset_path(page_background_src(preset))
-                 or picture_unreadable(_figure_asset_path(page_background_src(preset))))
-            else ''),
+            page_background_missing(preset) if (bleed_on or screen) else ''),
         'cover_template_gone': (meta.get('cover_template') or '?')
                                if meta.get('cover_mode') == 'designed'
                                and not meta.get('cover_template_data') else '',
@@ -8150,7 +8509,8 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         # set inside the margins instead
         'bleed_wanted':   [] if (bleed_on or screen) else bleed_figures(manuscript),
         # interior pictures printing soft: [(src, dpi, (w, h) px)], lowest first
-        'figures_soft':   sorted(((k, v[0], v[1]) for k, v in
+        # (whole dpi, rounded down: 199.5 shows as 199, under the 200 cutoff)
+        'figures_soft':   sorted(((k, int(v[0]), v[1]) for k, v in
                                   (getattr(final_doc, '_figure_dpi', None) or {}).items()
                                   if v[0] < FIGURE_SOFT_DPI), key=lambda r: r[1]),
         # designed pages (#74 Phase 6b): ones placed that the book has no

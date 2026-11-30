@@ -312,11 +312,16 @@ def _emph_span(tag):
     """A replacement wrapping a match's span in `tag` - unless the span starts
     or ends partway through a link, as `*[Guide*](url)` would: wrapped, it came
     out `<i><a>Guide</i></a>`, crossed tags no XHTML reader accepts. Left
-    alone, the asterisks print as typed."""
+    alone, the asterisks print as typed. `tag` 'b+i' nests both (bold-italic,
+    which crossed a link the same way until bug hunt 37.3)."""
+    tags = tag.split('+')
+    o = ''.join(f'<{t}>' for t in tags)
+    c = ''.join(f'</{t}>' for t in reversed(tags))
+
     def repl(m):
         if not _whole_links(m.group(1)):
             return m.group(0)
-        return f'<{tag}>{m.group(1)}</{tag}>'
+        return f'{o}{m.group(1)}{c}'
     return repl
 
 
@@ -513,11 +518,11 @@ def _inline(text, smartquotes=True):
     # comes out cross-nested (`<b><i>x</b></i>`), which is not well-formed: it
     # aborts the whole PDF build in ReportLab's parser, and makes the EPUB's
     # XHTML invalid. Matching the triple marker up front keeps the tags nested.
-    text = _esub(r'\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*', r'<b><i>\1</i></b>', text)
+    text = _esub(r'\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*', _emph_span('b+i'), text)
     # the later passes stay between the tags the earlier ones made: a `**`
     # inside a bold-italic span pairing with one after it (`***bold **a*** b**`)
     # crossed the tags again, which no XHTML parser (or ReportLab) accepts
-    text = _sub_between_tags(BOLDITAL_UNDER, r'<b><i>\1</i></b>', text)
+    text = _sub_between_tags(BOLDITAL_UNDER, _emph_span('b+i'), text)
     text = _sub_between_tags(r'\*\*(.+?)\*\*', _emph_span('b'), text)
     # The italic passes run on text that already carries <b>…</b>, and an
     # unpaired asterisk earlier in the line would otherwise pair with one inside
@@ -582,6 +587,13 @@ def _walk_block_texts(blocks):
                         blocks[i] = cur[:2] + (attrs,) + tuple(cur[3:])
                     yield _set, _model_get(blocks[i][2]['_statblock'], path)
                 continue
+            if meta.get('_caption'):
+                # a table's caption, above its rows: read first (39.3). As
+                # for a stat block, the shared attrs dict is never edited.
+                def _set(new, i=i):
+                    cur = blocks[i]
+                    blocks[i] = cur[:2] + (dict(cur[2], _caption=new),) + tuple(cur[3:])
+                yield _set, meta['_caption']
             for j in range(len(block[1])):
                 # Read the block back out of `blocks` rather than closing over the
                 # one captured at the start: a doc_block with two lines to rewrite
@@ -721,11 +733,18 @@ def _number_notes(chapter):
     """
     defs = chapter.pop('note_defs', {}) or {}
     seen, notes = {}, []
+    # what preflight names (39.1, 39.13): a label defined twice, one cited but
+    # never defined (a typo prints "[no note text]"), one defined but never
+    # cited (it prints as a numbered note nothing points at)
+    issues = {'duplicate': list(dict.fromkeys(chapter.pop('note_dups', []))),
+              'undefined': [], 'unused': []}
 
     def renumber(text):
         def sub(m):
             label = m.group(1)
             if label not in seen:
+                if label not in defs:
+                    issues['undefined'].append(label)
                 seen[label] = len(seen) + 1
                 notes.append({'n': seen[label], 'label': label,
                               'text': defs.get(label, '')})
@@ -753,10 +772,12 @@ def _number_notes(chapter):
         if orphan is None:
             break
         seen[orphan] = len(seen) + 1
+        issues['unused'].append(orphan)
         notes.append({'n': seen[orphan], 'label': orphan, 'text': defs[orphan]})
 
     if notes:
         chapter['notes'] = notes
+    return issues
 
 
 def _byline_split_at(title_line):
@@ -780,8 +801,9 @@ def _byline_split_at(title_line):
             depth = max(0, depth - 1)
         elif c == '|' and title_line[i - 1:i] == ' ' \
                 and title_line[i + 1:i + 2] == ' ' \
-                and (not depth or ']' not in title_line[i + 1:]):
-            # an unmatched `[` (no `]` ahead) is no link label
+                and (not depth or not re.search(r'(?<!\\)\]', title_line[i + 1:])):
+            # an unmatched `[` (no `]` ahead) is no link label; an escaped
+            # `\]` ahead closes nothing (bug hunt 37.12)
             return i - 1
     return -1
 
@@ -883,6 +905,11 @@ def parse_markdown(raw, smartquotes=True):
         nonlocal note_label, note_buf
         if note_label is not None:
             body = ' '.join(s.strip() for s in note_buf).strip()
+            if note_label in cur['note_defs']:
+                # the later one still wins, as it always has, but preflight
+                # names the label: silently printing one of two texts left the
+                # author no way to tell which (bug hunt 39.1)
+                cur.setdefault('note_dups', []).append(note_label)
             cur['note_defs'][note_label] = _inline(body, smartquotes)
             note_label, note_buf = None, []
 
@@ -950,6 +977,14 @@ def parse_markdown(raw, smartquotes=True):
             # printed, so an anchor, index entry or note in them would point
             # at nothing (an unresolved PDF destination stops the build)
             block_buf[:] = [(k, _PAGE_ALT_DROP_RE.sub('', t)) for k, t in block_buf]
+        if block_type == 'table' and str(block_attrs.get('caption') or '').strip():
+            # the caption read as the chapter's own text, so a note cited in
+            # it is numbered with the rest and an anchor or page reference in
+            # it is planted: inlined only when drawn, `[^x]` there printed
+            # nothing in either book (bug hunt 39.3). Read with smart
+            # punctuation off, as the builders always read a caption.
+            block_attrs = dict(block_attrs,
+                               _caption=_inline(block_attrs['caption'].strip(), False))
         if block_buf or block_type:
             blk = ('doc_block', list(block_buf))
             if block_type:
@@ -1097,11 +1132,49 @@ def parse_markdown(raw, smartquotes=True):
     flush_para()
 
     chapters = [c for c in chapters if c['blocks'] or c['title']]
-    for c in chapters:
-        _number_notes(c)
+    note_issues = []
+    for n, c in enumerate(chapters, 1):
+        for kind, labels in _number_notes(c).items():
+            note_issues += [(n, kind, label) for label in labels]
     out = {'chapters': chapters}
     if unclosed:
         out['blocks_unclosed'] = unclosed
+    # Read here, before a builder turns the neutral tags into its own: app.py
+    # hands one parse to both, and the PDF build rewrites the page references
+    # in place (39.9, 39.10, 39.13)
+    out['ref_issues'] = _ref_issues(chapters, note_issues)
+    return out
+
+
+def _ref_issues(chapters, note_issues):
+    """What preflight says about notes and link targets: `{'notes': [(chapter
+    no., 'duplicate'|'undefined'|'unused', label)], 'anchors': [(name,
+    [chapter no., …])], 'pagerefs': [name, …]}` - every `{#name}` written more
+    than once (or clashing with a chapter or heading's own name: only the
+    first lands, the rest print nothing), and every `{page: name}` that names
+    nothing (it prints "??")."""
+    out = {'notes': note_issues, 'anchors': [], 'pagerefs': []}
+    if not any(('<anchor ' in t or '<pageref ' in t)
+               for c in chapters for _s, t in _walk_block_texts(list(c.get('blocks', [])))):
+        return out
+    targets = book_targets(chapters)
+    written, missing = {}, []
+
+    def look(text, ch):
+        for m in ANCHOR_TAG_RE.finditer(text):
+            written.setdefault(m.group(1), []).append(ch_no[id(ch)])
+        for m in PAGEREF_TAG_RE.finditer(text):
+            if m.group(1) not in targets['where'] and m.group(1) not in missing:
+                missing.append(m.group(1))
+        return text
+    ch_no = {id(ch): n for n, ch in enumerate(chapters, 1)}
+    map_block_texts(chapters, look)
+    own = set(targets['own'])
+    for name, where in written.items():
+        if len(where) > 1 or name not in own:
+            # not in `own`: a chapter or a heading took the name first
+            out['anchors'].append((name, where))
+    out['pagerefs'] = missing
     return out
 
 
@@ -1605,6 +1678,54 @@ def _numbering_formats(doc):
     return out
 
 
+def table_header_rows(attrs, nrows):
+    """How many of a table's first rows are its header: `header="no"` none,
+    `header="2"` two (Word marks several as repeating), anything else one. Never
+    every row: a table that is all header has nothing to head."""
+    raw = str((attrs or {}).get('header', 'yes')).strip().lower()
+    if raw in ('no', 'false', '0', 'none'):
+        return 0
+    n = int(raw) if raw.isdigit() else 1
+    return max(0, min(n, nrows - 1))
+
+
+def _numbering_starts(doc):
+    """{(numId, level): first number} where a list doesn't start at 1: the
+    level's `w:start`, or the list's own `w:startOverride` (Word's Set
+    Numbering Value) over it."""
+    from docx.oxml.ns import qn
+    try:
+        root = doc.part.numbering_part.element
+    except Exception:
+        return {}
+
+    def val(el):
+        try:
+            return int(el.get(qn('w:val')))
+        except (TypeError, ValueError, AttributeError):
+            return None
+    abstract = {}
+    for an in root.findall(qn('w:abstractNum')):
+        lv = {}
+        for lvl in an.findall(qn('w:lvl')):
+            start = val(lvl.find(qn('w:start')))
+            if start is not None:
+                lv[int(lvl.get(qn('w:ilvl')) or 0)] = start
+        abstract[an.get(qn('w:abstractNumId'))] = lv
+    out = {}
+    for num in root.findall(qn('w:num')):
+        ref = num.find(qn('w:abstractNumId'))
+        lv = dict(abstract.get(ref.get(qn('w:val')) if ref is not None else None, {}))
+        for ov in num.findall(qn('w:lvlOverride')):
+            start = val(ov.find(qn('w:startOverride')))
+            if start is not None:
+                lv[int(ov.get(qn('w:ilvl')) or 0)] = start
+        for level, start in lv.items():
+            if start != 1:
+                out[(num.get(qn('w:numId')), level)] = start
+    return out
+
+
 def _note_ref(ref, notes, report):
     """A `[^label]` marker for one Word note, registering its text for output.
 
@@ -1800,13 +1921,31 @@ def _table_md(tbl, report, notes=None, stem=''):
     A pipe inside a cell would read as a column break, so it becomes a slash —
     the one substitution made here, and vanishingly rare in a Word table.
     """
-    rows, figs = [], []
+    from docx.oxml.ns import qn
+    rows, figs, marked, cell_rows = [], [], 0, []
     for row in tbl.rows:
         cells = _row_cells(row, report, notes, stem, figs)
-        if any(cells):
+        # an empty row between groups is kept when it has columns to hold it
+        # open; a one-column blank row is only a gap (bug hunt 38.10)
+        if any(cells) or len(cells) > 1:
+            # Word's "Repeat as header row" marks the leading header rows
+            try:
+                tr_pr = row._tr.trPr
+                head = (tr_pr is not None and tr_pr.find(qn('w:tblHeader')) is not None
+                        and tr_pr.find(qn('w:tblHeader')).get(qn('w:val'), 'true')
+                        not in ('0', 'false', 'off'))
+            except Exception:
+                head = False
+            if head and marked == len(rows):
+                marked += 1
             # a row starting `~~~` would close the table and open a block
             # that swallowed what followed
             rows.append(_guard(' | '.join(cells)))
+            cell_rows.append(cells)
+    while rows and not any(cell_rows[-1]):
+        rows.pop(); cell_rows.pop()           # trailing blank rows are nothing
+    while rows and not any(cell_rows[0]):
+        rows.pop(0); cell_rows.pop(0); marked = max(0, marked - 1)
     after = []
     for fn, alt in figs:
         report['figures'] += 1
@@ -1815,10 +1954,15 @@ def _table_md(tbl, report, notes=None, stem=''):
     if not rows:
         return after
     report['tables'] += 1
-    # Word marks a header row in tblHeader; absent that, assume the first row is
-    # one only when every cell in it is non-empty and the table has body rows
-    header = len(rows) > 1 and all(c.strip() for c in rows[0].split('|'))
-    fence = '~~~ table' + ('' if header else ' header="no"')
+    # Word marks header rows in tblHeader (bug hunt 38.7); absent that, assume
+    # the first row is one only when every cell in it is non-empty and the
+    # table has body rows
+    marked = min(marked, len(rows) - 1)
+    if marked:
+        fence = '~~~ table' + (f' header="{marked}"' if marked > 1 else '')
+    else:
+        header = len(rows) > 1 and all(c.strip() for c in cell_rows[0])
+        fence = '~~~ table' + ('' if header else ' header="no"')
     return ['', fence] + rows + ['~~~', ''] + after
 
 
@@ -1957,7 +2101,7 @@ def _import_docx(path, report, stem):
         nonlocal list_buf, list_start
         if list_buf:
             header = '~~~ list type="number"' if list_numbered else '~~~ list'
-            if list_numbered and list_start > 1:
+            if list_numbered and list_start != 1:
                 header += f' start="{list_start}"'
             out.extend(['', header])
             for i, item in enumerate(list_buf):
@@ -2001,6 +2145,7 @@ def _import_docx(path, report, stem):
     except Exception:                             # older python-docx: no tables
         body = list(doc.paragraphs)
     numbering = _numbering_formats(doc)
+    starts = _numbering_starts(doc)
     list_counts = {}        # numId -> items so far at the top level of that list
 
     top_level, title_para = _top_heading_level(body)
@@ -2076,6 +2221,18 @@ def _import_docx(path, report, stem):
             out.extend(['', '#' * level + ' ' + text, ''])
             continue
         if not text:
+            # an empty numbered item still takes its number: Word prints the
+            # next item as 3, not 2 (bug hunt 38.5). The list breaks there and
+            # picks up again with the right start.
+            num_id, ilvl = _num_ref(p)
+            fmt = numbering.get((num_id, ilvl)) if num_id else None
+            if num_id and fmt and fmt not in ('bullet', 'none'):
+                key = (num_id, ilvl)
+                if list_buf and list_key == key:
+                    flush_list()
+                list_counts[key] = list_counts.get(key, 0) + 1
+                for k in [k for k in list_counts if k[0] == num_id and k[1] > ilvl]:
+                    del list_counts[k]
             continue
         try:
             centred = p.alignment is not None and 'CENTER' in str(p.alignment)
@@ -2130,7 +2287,7 @@ def _import_docx(path, report, stem):
                 list_numbered, list_key = numbered, key
                 # a list picked up again after its nested items carries on
                 # counting where it was
-                list_start = list_counts.get(key, 0) + 1
+                list_start = starts.get(key, 1) + list_counts.get(key, 0)
             if num_id:
                 list_counts[key] = list_counts.get(key, 0) + 1
                 for k in [k for k in list_counts if k[0] == num_id and k[1] > ilvl]:
@@ -2185,7 +2342,10 @@ def _attr_quoted(value):
     inside a value (`title="The "Silent" Door"`), so it is written as it is -
     a quoted title used to be dropped altogether - unless it holds what would
     read as the start of another attribute (` key="`), whose quotes are made
-    curly."""
+    curly. A fence header is one line: Word alt text over several lines put
+    the rest under the header, where it read as a printed caption (bug hunt
+    37.10), so line breaks become spaces."""
+    value = ' '.join(value.split())
     if re.search(r'\s\w+=["\u201c\u201d]', value):
         out, open_ = [], True
         for ch in value:
