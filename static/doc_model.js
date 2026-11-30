@@ -76,7 +76,7 @@
       if (c === '[') depth++;
       else if (c === ']') depth = Math.max(0, depth - 1);
       else if (c === '|' && t.charAt(i - 1) === ' ' && t.charAt(i + 1) === ' ' &&
-               (!depth || t.indexOf(']', i + 1) < 0)) return i - 1;   // unmatched `[` is no label
+               (!depth || !/(^|[^\\])\]/.test(t.slice(i + 1)))) return i - 1;   // unmatched `[` is no label; `\]` closes nothing (37.12)
     }
     return -1;
   }

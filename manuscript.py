@@ -312,11 +312,16 @@ def _emph_span(tag):
     """A replacement wrapping a match's span in `tag` - unless the span starts
     or ends partway through a link, as `*[Guide*](url)` would: wrapped, it came
     out `<i><a>Guide</i></a>`, crossed tags no XHTML reader accepts. Left
-    alone, the asterisks print as typed."""
+    alone, the asterisks print as typed. `tag` 'b+i' nests both (bold-italic,
+    which crossed a link the same way until bug hunt 37.3)."""
+    tags = tag.split('+')
+    o = ''.join(f'<{t}>' for t in tags)
+    c = ''.join(f'</{t}>' for t in reversed(tags))
+
     def repl(m):
         if not _whole_links(m.group(1)):
             return m.group(0)
-        return f'<{tag}>{m.group(1)}</{tag}>'
+        return f'{o}{m.group(1)}{c}'
     return repl
 
 
@@ -513,11 +518,11 @@ def _inline(text, smartquotes=True):
     # comes out cross-nested (`<b><i>x</b></i>`), which is not well-formed: it
     # aborts the whole PDF build in ReportLab's parser, and makes the EPUB's
     # XHTML invalid. Matching the triple marker up front keeps the tags nested.
-    text = _esub(r'\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*', r'<b><i>\1</i></b>', text)
+    text = _esub(r'\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*', _emph_span('b+i'), text)
     # the later passes stay between the tags the earlier ones made: a `**`
     # inside a bold-italic span pairing with one after it (`***bold **a*** b**`)
     # crossed the tags again, which no XHTML parser (or ReportLab) accepts
-    text = _sub_between_tags(BOLDITAL_UNDER, r'<b><i>\1</i></b>', text)
+    text = _sub_between_tags(BOLDITAL_UNDER, _emph_span('b+i'), text)
     text = _sub_between_tags(r'\*\*(.+?)\*\*', _emph_span('b'), text)
     # The italic passes run on text that already carries <b>…</b>, and an
     # unpaired asterisk earlier in the line would otherwise pair with one inside
@@ -780,8 +785,9 @@ def _byline_split_at(title_line):
             depth = max(0, depth - 1)
         elif c == '|' and title_line[i - 1:i] == ' ' \
                 and title_line[i + 1:i + 2] == ' ' \
-                and (not depth or ']' not in title_line[i + 1:]):
-            # an unmatched `[` (no `]` ahead) is no link label
+                and (not depth or not re.search(r'(?<!\\)\]', title_line[i + 1:])):
+            # an unmatched `[` (no `]` ahead) is no link label; an escaped
+            # `\]` ahead closes nothing (bug hunt 37.12)
             return i - 1
     return -1
 
@@ -2185,7 +2191,10 @@ def _attr_quoted(value):
     inside a value (`title="The "Silent" Door"`), so it is written as it is -
     a quoted title used to be dropped altogether - unless it holds what would
     read as the start of another attribute (` key="`), whose quotes are made
-    curly."""
+    curly. A fence header is one line: Word alt text over several lines put
+    the rest under the header, where it read as a printed caption (bug hunt
+    37.10), so line breaks become spaces."""
+    value = ' '.join(value.split())
     if re.search(r'\s\w+=["\u201c\u201d]', value):
         out, open_ = [], True
         for ch in value:

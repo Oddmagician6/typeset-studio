@@ -306,12 +306,26 @@ def decode_image(src):
     """Decode an image file (a path or a file object) all the way through,
     raising if it can't be, and return its format: Pillow's verify() reads
     only the header, so a JPEG cut off part way passed it. A JPEG is decoded
-    at an eighth of its size, which still reads every byte of it."""
+    at an eighth of its size, which still reads every byte of it.
+
+    load() alone skips what verify() checked (bug hunt 37.8): a PNG's chunk
+    checksums, IDAT's among them, are verified as well, and every frame of
+    an animated GIF/PNG/WebP is decoded, not just the first."""
+    start = src.tell() if hasattr(src, 'tell') else None
     with PILImage.open(src) as im:
-        if im.format == 'JPEG':
+        fmt = im.format
+        if fmt == 'JPEG':
             im.draft(im.mode, (max(1, im.size[0] // 8), max(1, im.size[1] // 8)))
         im.load()
-        return im.format
+        for i in range(1, getattr(im, 'n_frames', 1) or 1):
+            im.seek(i)
+            im.load()
+    if fmt == 'PNG':
+        if start is not None:
+            src.seek(start)
+        with PILImage.open(src) as im:
+            im.verify()
+    return fmt
 
 
 def picture_unreadable(path):
@@ -590,12 +604,21 @@ def _upright(path):
                 if deep:
                     # a 16-bit grey scan: ReportLab's RGB conversion clips
                     # every sample past 255, printing the midtones white
-                    # (bug hunt 35.1). Scale it down to 8 bits first.
+                    # (bug hunt 35.1). Scale it down to 8 bits first. The
+                    # range comes from the mode, not the samples: judged by
+                    # the brightest one, a dark scan that peaked at 255 went
+                    # through unscaled and printed near white (bug hunt 37.4).
+                    # 'I' and 'F' carry no depth; a PNG or 16-bit TIFF in
+                    # 'I' is 16-bit, anything brighter than that is 32-bit.
                     hi = out.getextrema()[1]
+                    if out.mode.startswith('I;16') or out.mode == 'I':
+                        top = 65535 if hi <= 65535 else hi
+                    else:
+                        top = 65535 if hi > 255 else 255
                     if out.mode != 'F':
                         out = out.convert('I')
-                    if hi > 255:
-                        out = out.point(lambda v: v * (255.0 / 65535))
+                    if top != 255:
+                        out = out.point(lambda v: v * (255.0 / top))
                     out = out.convert('L')
                 if out.mode == 'P' and 'transparency' in out.info:
                     # the turned copy is no longer a PNG to ReportLab, which then
@@ -4562,7 +4585,9 @@ def _note_figure_dpi(canv, path, label, w, h):
     px = _print_px(path)
     if not px:
         return
-    dpi = int(round(min(px[0] / (w / 72.0), px[1] / (h / 72.0))))
+    # kept unrounded until the cutoff is applied: rounded first, 199.5 dpi
+    # passed as 200 (bug hunt 37.13)
+    dpi = min(px[0] / (w / 72.0), px[1] / (h / 72.0))
     if label not in res or dpi < res[label][0]:
         res[label] = (dpi, px)
 
@@ -6375,6 +6400,12 @@ def _after_first_word(tag, markup, start=0):
             j = markup.find('>', i)
             if j < 0:
                 break
+            if re.match(r'<br\b', markup[i:j + 1], re.I):
+                # a line break ends the word, and the line: an anchor at a
+                # verse line's end went on past it, to the next line's first
+                # word - and to the next page when that started one (bug hunt
+                # 37.5). Before the break it stays on its own line.
+                return markup[:i] + tag + markup[i:]
             i = j + 1
             continue
         if ch in _WORD_SPACE:
@@ -7423,17 +7454,26 @@ _UPRIGHT_CACHE = {}
 
 
 def _upright_cached(path):
-    """`_upright(path)`, kept for the file as it is now: a page background is
-    painted on every page, and a turned photo was decoded afresh for each."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return path
+    """(drawable, width, height) for a page background, kept for the file as
+    it is now: it is painted on every page, and a turned photo was decoded
+    afresh for each. An upright JPEG goes as its path, which ReportLab keys by
+    name (it has no transparency to keep); anything else as one ImageReader,
+    so its pixels are decoded once - a fresh reader per page decoded and
+    hashed a full-size picture on every page of the book (bug hunt 37.7)."""
+    from reportlab.lib.utils import ImageReader
+    st = os.stat(path)
     key = (path, st.st_mtime_ns, st.st_size)
     if key not in _UPRIGHT_CACHE:
         if len(_UPRIGHT_CACHE) >= 4:
             _UPRIGHT_CACHE.clear()
-        _UPRIGHT_CACHE[key] = _upright(path)
+        src = _upright(path)
+        ir = ImageReader(src)
+        iw, ih = ir.getSize()
+        jpeg = False
+        if isinstance(src, str):
+            with open(src, 'rb') as f:
+                jpeg = f.read(3) == bytes((0xFF, 0xD8, 0xFF))
+        _UPRIGHT_CACHE[key] = (src if jpeg else ir, iw, ih)
     return _UPRIGHT_CACHE[key]
 
 
@@ -7454,17 +7494,26 @@ def paint_background(canv, bg, x, y, pw, ph):
         canv.rect(x, y, pw, ph, stroke=0, fill=1)
     if bg['path']:
         try:
-            from reportlab.lib.utils import ImageReader
             # upright, and its transparency kept: a phone photo printed
             # on its side and a PNG's clear pixels painted over the page
             # colour (bug hunt 35.5)
-            ir = ImageReader(_upright_cached(bg['path']))
-            iw, ih = ir.getSize()
+            ir, iw, ih = _upright_cached(bg['path'])
             s = max(pw / iw, ph / ih)
             w, h = iw * s, ih * s
             canv.setFillAlpha(bg['opacity'])
-            canv.drawImage(ir, x + (pw - w) / 2, y + (ph - h) / 2,
-                           width=w, height=h, mask='auto')
+            # drawn once into a form the pages share: ReportLab hashes every
+            # pixel of a reader to find its image again, which on a long book
+            # was a full-size picture hashed per page (bug hunt 37.7)
+            form = 'tsbg%x_%d_%d' % (abs(hash((bg['path'], id(ir)))),
+                                     round(pw * 100), round(ph * 100))
+            if not canv.hasForm(form):
+                canv.beginForm(form, (pw - w) / 2, (ph - h) / 2,
+                               (pw + w) / 2, (ph + h) / 2)
+                canv.drawImage(ir, (pw - w) / 2, (ph - h) / 2,
+                               width=w, height=h, mask='auto')
+                canv.endForm()
+            canv.translate(x, y)
+            canv.doForm(form)
         except Exception:
             pass        # an unreadable picture: the page colour alone
     canv.restoreState()
@@ -8150,7 +8199,8 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         # set inside the margins instead
         'bleed_wanted':   [] if (bleed_on or screen) else bleed_figures(manuscript),
         # interior pictures printing soft: [(src, dpi, (w, h) px)], lowest first
-        'figures_soft':   sorted(((k, v[0], v[1]) for k, v in
+        # (whole dpi, rounded down: 199.5 shows as 199, under the 200 cutoff)
+        'figures_soft':   sorted(((k, int(v[0]), v[1]) for k, v in
                                   (getattr(final_doc, '_figure_dpi', None) or {}).items()
                                   if v[0] < FIGURE_SOFT_DPI), key=lambda r: r[1]),
         # designed pages (#74 Phase 6b): ones placed that the book has no

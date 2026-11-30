@@ -3609,8 +3609,7 @@ def _cover_page_jpeg(preset, meta, jpg_path):
         if art and os.path.exists(art):
             # the engine leaves art it can't decode off page 1, and the blank
             # page would then go out as the store listing and the ebook cover
-            with Image.open(art) as im:
-                im.load()
+            engine.decode_image(art)
         cover_meta = dict(meta)
         # the cover is the trimmed page: an interior with bleed would widen it
         cover_meta.update(front_matter='none', include_toc=False,
@@ -6241,12 +6240,10 @@ def _is_image(data, ext=None):
     went into the EPUB declared as a PNG (bug hunt 32.10; Figures already
     checked this)."""
     try:
-        from PIL import Image
         # verify() only reads the header: a JPEG cut off part way through
-        # passes it, then prints as nothing. Decoding it all catches that.
-        with Image.open(io.BytesIO(data)) as im:
-            fmt = im.format
-            im.load()
+        # passes it, then prints as nothing. Decoding it all catches that,
+        # with PNG checksums and every GIF frame checked too (bug hunt 37.8).
+        fmt = engine.decode_image(io.BytesIO(data))
     except Exception:
         return False
     want = _EXT_FORMAT.get((ext or '').lower())

@@ -466,6 +466,11 @@ f.onload = function () {
     loadMd('# Salt [Draft | Ada Vale\n\nText.\n');
     return q('.wb-chapter').textContent + ' / ' + q('.wb-chapter').dataset.byline;
   });
+  run('bh37-escaped-bracket', function () {
+    // an escaped `\]` after an unmatched `[` closes nothing: the byline splits
+    loadMd('# Draft [working | Ada \\]\n\nText.\n');
+    return q('.wb-chapter').textContent + ' / ' + q('.wb-chapter').dataset.byline;
+  });
   run('bh33-span-sentinel', function () {
     // the emphasis parser's own sentinel, typed as text, stays text
     loadMd('# One\n\na 0 b *c 0* **d**\n');
