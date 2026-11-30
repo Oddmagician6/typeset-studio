@@ -396,14 +396,17 @@
                       link: link || '', index: true });
           return;
         }
+        // a link target or page reference keeps the link it sits in: read
+        // back as unlinked, it split `[compare {page: x} here](#map)` into
+        // two links around it on save (bug hunt 39.11)
         if (child.dataset && child.dataset.anchor) {    // a link target
           runs.push({ text: child.dataset.anchor, bold: bold, italic: italic,
-                      link: '', anchor: true });
+                      link: link || '', anchor: true });
           return;
         }
         if (child.dataset && child.dataset.pageref) {   // a page reference
           runs.push({ text: child.dataset.pageref, bold: bold, italic: italic,
-                      link: '', pageref: true });
+                      link: link || '', pageref: true });
           return;
         }
         if (isForeignEl(child)) return;                 // an extension's own overlay

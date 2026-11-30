@@ -489,6 +489,12 @@ f.onload = function () {
         + (el.querySelector('.wb-doc-body').style.counterReset || '-');
     }).join(' / ');
   });
+  // ---- bug hunt round 9, section 39: notes and cross-references
+  run('bh39-pageref-in-link', function () {
+    // a page reference (or a link target) inside a link keeps it whole
+    loadMd('# One\n\n[compare {page: appendix} here](#map) and [the {#vault} door](#map)\n');
+    caret(q('.wb-para'), true); type(' now'); return getMd();
+  });
   run('bh33-span-sentinel', function () {
     // the emphasis parser's own sentinel, typed as text, stays text
     loadMd('# One\n\na 0 b *c 0* **d**\n');

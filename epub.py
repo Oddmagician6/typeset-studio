@@ -284,7 +284,20 @@ def _apply_page_refs(chapters, meta, preset):
             closes = [a.start() for a in re.finditer('</a>', text)]
             text = _MS_PAGEREF_TAG_RE.sub(ref, text)
         return text
+    # the matter pages' page references read these (`_matter_pagerefs`)
+    _BUILD.ref_labels = labels
     return _ms_map_texts(out, render), hrefs
+
+
+def _matter_pagerefs(markup):
+    """A matter page's `{page: name}` as a chapter's is set: a link reading
+    the target's name, or "??". Stripped before, a foreword's "See page
+    {page: map}" read "See page ." (bug hunt 39.6)."""
+    labels = getattr(_BUILD, 'ref_labels', None) or {}
+    return _MS_PAGEREF_TAG_RE.sub(
+        lambda m: (f'<a href="#{m.group(1)}">'
+                   f'{html.escape(labels[m.group(1)], quote=False)}</a>'
+                   if m.group(1) in labels else '??'), markup)
 
 
 # The book's language (23.5): every book said it was English, so a French one
@@ -408,7 +421,7 @@ def _text_to_html(text):
     return html.escape(text or '', quote=False)
 
 
-def _md_emph_to_html(text, smartquotes=False):
+def _md_emph_to_html(text, smartquotes=False, pagerefs=False):
     """Convert raw author Markdown (links, emphasis, escapes) to HTML.
 
     For the places that render **raw author text** — the matter pages, the
@@ -421,9 +434,15 @@ def _md_emph_to_html(text, smartquotes=False):
     """
     # an index marker on a matter page has nowhere to point: it prints nothing,
     # and so do an anchor, a page reference and a note reference there
+    # - a matter page's page reference excepted (`pagerefs`, 39.6)
     for rx in (_MS_INDEX_SRC_RE, _MS_ANCHOR_SRC_RE, _MS_PAGE_SRC_RE, _MS_NOTE_REF_RE):
+        if rx is _MS_PAGE_SRC_RE and pagerefs:
+            continue
         text = re.sub(r'(?<!\\)' + rx.pattern, '', text)
-    return _markup_to_html(_ms_inline(text, bool(smartquotes)))
+    markup = _ms_inline(text, bool(smartquotes))
+    if pagerefs and '<pageref ' in markup:
+        markup = _matter_pagerefs(markup)
+    return _markup_to_html(markup)
 
 
 # ---------------------------------------------------------------- CSS
@@ -846,9 +865,9 @@ def _matter_xhtml(heading, text, css_class, style='body', smartquotes=True):
             md = '**' + name.strip() + '**'
             if bio.strip():
                 md += ' — ' + bio.strip()
-            body += f'  <p>{_md_emph_to_html(md, smartquotes)}</p>\n'
+            body += f'  <p>{_md_emph_to_html(md, smartquotes, pagerefs=True)}</p>\n'
             continue
-        body += f'  <p{cls}>{_md_emph_to_html(b, smartquotes)}</p>\n'
+        body += f'  <p{cls}>{_md_emph_to_html(b, smartquotes, pagerefs=True)}</p>\n'
     body += '</div>\n'
     return _xhtml(heading or 'Front Matter', body)
 
@@ -991,7 +1010,11 @@ def _table_html(rows_paras, attrs, tm=None):
     out = [f'  <table class="block-table rules-{rules} head-{head_cls}"{wstyle}>']
     caption = (attrs.get('caption', '') or '').strip()
     if caption:
-        out.append(f'    <caption>{_md_emph_to_html(caption)}</caption>')
+        # read at parse time with the chapter's text, so a note cited in it
+        # is numbered and linked (bug hunt 39.3)
+        out.append('    <caption>' + (_markup_to_html(attrs['_caption'])
+                                       if attrs.get('_caption') else
+                                       _md_emph_to_html(caption)) + '</caption>')
     shares = _table_shares(attrs.get('widths', ''), cols)
     if shares:
         out.append('    <colgroup>')
@@ -2029,6 +2052,7 @@ def build_epub(manuscript, preset, out_path, meta):
             shutil.rmtree(d, ignore_errors=True)
         _BUILD.tmpdirs = []
         _BUILD.lang = 'en'
+        _BUILD.ref_labels = {}
 
 
 def _page_source(meta):

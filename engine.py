@@ -3219,12 +3219,14 @@ def _split_initial(markup):
 
 class DropCap(Flowable):
     """Sunken drop cap: first lines set beside the initial, rest flows below."""
-    def __init__(self, text, body_style, cap_font, lines=3, marks=(), page_h=None):
+    def __init__(self, text, body_style, cap_font, lines=3, marks=(), page_h=None,
+                 split=None):
         super().__init__()
         self._page_h = page_h          # the text area's height: taller splits
         self.text, self.body, self.cap_font, self.lines = text, body_style, cap_font, lines
         self._marks = list(marks)      # its index and anchor markers, set at its top
-        self._cap, self._rest = _split_initial(text)
+        # `split`: (initial, rest) when the caller parted them (its links, 39.8)
+        self._cap, self._rest = split or _split_initial(text)
         self._rest = self._rest.lstrip()
 
     def wrap(self, availWidth, availHeight):
@@ -3420,6 +3422,7 @@ class BookDoc(BaseDocTemplate):
         self._fn_assign   = {}
         self._fn_flow     = {}
         self._fn_drawn    = set()   # notes actually set on a page
+        self._plated      = set()   # notes a bleed plate sets in its caption band
         self._index_hits  = []      # (marker key, page) as each index marker is set
         self._anchor_hits = {}      # link target -> the page it was first set on
         self._pos_hits    = {}      # (chapter, block) -> the page it was first set on
@@ -4009,7 +4012,7 @@ _NOTE_MARK_RE = re.compile(r'<note n="(\d+)" id="[\w\-]+"/>')
 # the rendered marker, with or without its link — a footnote's marker has no
 # anchor to point at, and the opening-paragraph fix has to catch both forms
 _NOTE_SUPER_RE = re.compile(
-    r'(?:<a href="#note-\d+-\d+">)?<super[^>]*>(\d+)</super>(?:</a>)?')
+    r'(?:<a href="#_ts-note-\d+-\d+">)?<super[^>]*>(\d+)</super>(?:</a>)?')
 
 
 def _esc_markup(text):
@@ -4105,6 +4108,35 @@ def _unicode_super(n, font_name):
     return ''.join(out)
 
 
+# not a measuring pass's note link (`tsfn://`): its note is a superscript
+# letter by now, its `</a>` gone with it, and `FnProbe` reports its page
+_LINK_OPEN_RE = re.compile(r'<a href="(?!tsfn://)[^"]*">')
+_LINK_O, _LINK_C = '', ''      # a link's start and end, as one character
+
+
+def _restore_links(parts, opens):
+    """Pieces of an opening paragraph with their links put back (`opens`, in
+    order, for each `_LINK_O`): a link a piece ends inside is closed there
+    and opened again at the start of the next, so each is whole markup."""
+    it, cur, out = iter(opens), None, []
+    for part in parts:
+        buf = [cur] if cur else []
+        for ch in part:
+            if ch == _LINK_O:
+                cur = next(it, '')
+                buf.append(cur)
+            elif ch == _LINK_C:
+                if cur:
+                    buf.append('</a>')
+                cur = None
+            else:
+                buf.append(ch)
+        if cur:
+            buf.append('</a>')
+        out.append(''.join(buf))
+    return out
+
+
 def _opening_para(text, st, preset, fonts, hyph=None):
     style = preset['chapter']['open_style']
     if style != 'none':
@@ -4112,28 +4144,44 @@ def _opening_para(text, st, preset, fonts, hyph=None):
         text = _NOTE_SUPER_RE.sub(
             lambda m: _unicode_super(m.group(1), fonts['regular']) or m.group(1),
             text)
-    plain = _plain(text)
+    # its links are kept through the plain-text step as two marks, put back
+    # (and closed and reopened where the initial or a lead-in parts one) by
+    # `_restore_links`: dropped with the other tags, a link in an opening
+    # paragraph printed its words but went nowhere (bug hunt 39.8)
+    opens = _LINK_OPEN_RE.findall(text) if style != 'none' else []
+    plain = _plain(_LINK_OPEN_RE.sub(_LINK_O, text).replace('</a>', _LINK_C)
+                   if opens else text)
     # the decorative openings set plain words, so the paragraph's index
     # markers are lifted out and report from just before it
     marks = ([IndexMark(_INDEX_DRAW_RE.findall(text))]
              if style != 'none' and '_ts_index' in text else [])
     if style != 'none' and '_ts_anchor' in text:      # link targets likewise
         marks.append(AnchorMark(_ANCHOR_DRAW_RE.findall(text)))
+    if style in ('dropcap', 'raised_initial'):
+        # the initial is drawn as plain letters: a link it opens starts again
+        # with the words after it
+        k = len(plain) - len(plain.lstrip(_LINK_O))
+        cap, rest = _split_initial(plain[k:])
+        rest = _restore_links([plain[:k] + rest], opens)[0]
+        # a link that was the initial alone is empty now; one that starts
+        # with a space has it moved out in front, where lstrip finds it
+        rest = re.sub(r'^(<a href="[^"]*">)(\s+)', r'\2\1',
+                      re.sub(r'<a href="[^"]*"></a>', '', rest))
     if style == 'dropcap':
-        plain_h = _hyphenate_markup(plain, hyph) if hyph else plain
+        rest = _hyphenate_markup(rest, hyph) if hyph else rest
         # a drop cap can't split, so it sets its own markers: when it moves
         # on to the next page or column they go with it, not stay behind
         trim, mar = preset['trim'], preset['margins']
-        return [DropCap(plain_h, st['first'], fonts.get('bold', fonts['regular']),
+        return [DropCap(cap + rest, st['first'], fonts.get('bold', fonts['regular']),
                         lines=preset['chapter'].get('dropcap_lines', 3), marks=marks,
-                        page_h=(trim['h'] - mar['top'] - mar['bottom']) * inch)]
+                        page_h=(trim['h'] - mar['top'] - mar['bottom']) * inch,
+                        split=(cap, rest))]
     # The two that set a paragraph carry the markers in its first line: as
     # flowables of their own in front of it they drew on the opener page even
     # when the paragraph moved on to the next one, and the index and any page
     # reference read the old page.
     tags = ''.join(_MARKER_TAGS_RE.findall(text))
     if style == 'raised_initial':
-        cap, rest = _split_initial(plain)
         rest = _hyphenate_markup(rest, hyph) if hyph else rest
         return [RaisedInitial(cap, tags + rest.lstrip(), st['first'], fonts['regular'],
                               word_gap=rest[:1].isspace())]
@@ -4141,9 +4189,14 @@ def _opening_para(text, st, preset, fonts, hyph=None):
         words = plain.split(' ')
         n     = preset['chapter'].get('leadin_words', 4)
         lead, rest = ' '.join(words[:n]), ' '.join(words[n:])
+        lead, rest = _restore_links([lead, rest], opens)
         big   = int(st['first'].fontSize * 1.05)
         rest  = _hyphenate_markup(rest, hyph) if hyph else rest
-        return [Paragraph(f'{tags}<font size="{big}">{_upper_text(lead, st["first"].fontName)}'
+        # capitals between the tags only: a link's target keeps its case
+        lead = re.sub(r'(^|>)([^<]+)',
+                      lambda m: m.group(1) + _upper_text(m.group(2), st['first'].fontName),
+                      lead)
+        return [Paragraph(f'{tags}<font size="{big}">{lead}'
                           f'</font> {rest}', st['first'])]
     text_h = _hyphenate_markup(text, hyph) if hyph else text
     return [Paragraph(text_h, st['first'])]
@@ -4757,10 +4810,17 @@ class BleedPlate(Flowable):
             c.drawCentredString(bx + bw / 2.0, by + bh / 2.0,
                                 f'missing image: {self.label}'[:90])
         c.restoreState()
-        if not self.caption:
+        notes = self._notes(doc)
+        if not self.caption and not notes:
             return
         sizes = [p.wrap(self.width, self.height) for p in self.caption]
         total = sum(h + p.style.spaceBefore for p, (_, h) in zip(self.caption, sizes))
+        em = getattr(doc, 'preset', {}).get('endnotes', {}) if notes else {}
+        note_gap = em.get('foot_gap', 10.0) if self.caption else 0.0
+        note_sizes = [fl.wrap(self.width, self.height) for _, fl in notes]
+        if notes:
+            total += note_gap + sum(h + fl.style.spaceAfter
+                                    for (_, fl), (_, h) in zip(notes, note_sizes))
         if total > self.height:
             # drawn up from the foot, its opening lines would run off the page
             raise DoesNotFit(
@@ -4776,6 +4836,39 @@ class BleedPlate(Flowable):
         for p, (_, h) in zip(self.caption, sizes):
             y -= p.style.spaceBefore + h
             p.drawOn(c, 0, y)
+        if notes:
+            y -= note_gap
+            if self.caption and em.get('foot_rule', True):
+                c.saveState()
+                c.setStrokeGray(0.45)
+                c.setLineWidth(0.5)
+                c.line(0, y + note_gap / 2.0,
+                       self.width * em.get('foot_rule_width', 0.3), y + note_gap / 2.0)
+                c.restoreState()
+            for (key, fl), (_, h) in zip(notes, note_sizes):
+                y -= h
+                fl.drawOn(c, 0, y)
+                y -= fl.style.spaceAfter
+                doc._fn_drawn.add(key)
+
+    def _notes(self, doc):
+        """The footnotes its caption cites, as [(key, flowable)], set in its
+        own caption band: the page is the picture's, so the foot of the page
+        has none for them, and they went to the next page of text, away from
+        their citation (bug hunt 39.5). A measuring pass learns their keys
+        here (`_plated`), so the footnote plan leaves them out."""
+        if not isinstance(doc, BookDoc) or not self.caption:
+            return []
+        keys = []
+        for p in self.caption:
+            text = getattr(p, 'text', '') or ''
+            found = [(int(a), int(b)) for a, b in re.findall(
+                r'{}(\d+)-(\d+)'.format(re.escape(_FN_SCHEME)), text)]
+            if not found and getattr(self, 'fn_ch', None) is not None:
+                found = [(self.fn_ch, int(n)) for n in _NOTE_SUPER_RE.findall(text)]
+            keys += [k for k in found if k not in keys]
+        doc._plated.update(keys)
+        return [(k, doc._fn_flow[k]) for k in keys if k in doc._fn_flow]
 
 
 # Designed pages (#74 Phase 6b): `~~~ page src="handout-1" side="right"` puts
@@ -5418,7 +5511,10 @@ def _render_table_block(block_paras, attrs, preset, fonts, st, avail_w, hyph=Non
             alignment=_ALIGN_MAP.get(tm.get('caption_align', 'center'), TA_CENTER),
             spaceBefore=0, spaceAfter=tm.get('caption_gap', 5.0),
         )
-        cap = Paragraph(_ms_inline(caption, False), cap_style)
+        # read at parse time, so its notes, anchors and page references were
+        # set with the chapter's (39.3)
+        cap = Paragraph(attrs['_caption'] if attrs.get('_caption')
+                        else _ms_inline(caption, False), cap_style)
         # keep the caption with the table's first rows; never KeepTogether the
         # whole table (keepWithNext does), which must be free to split
         cap._ts_heads = True
@@ -6063,7 +6159,10 @@ def _render_doc_block(block_paras, preset, fonts, st, avail_w, hyph=None, block_
 
 
 def _note_anchor(ch_idx, n):
-    return f'note-{ch_idx}-{n}'
+    # a name no `{#name}` can spell (those start with a letter or digit): an
+    # author's `{#note-1-1}` was taken over by the Notes page's entry, and a
+    # link to it jumped there (bug hunt 39.7)
+    return f'_ts-note-{ch_idx}-{n}'
 
 
 def _note_text_markers(text, ch_idx, size, link):
@@ -6487,11 +6586,13 @@ def _after_first_word(tag, markup, start=0):
             j = markup.find('>', i)
             if j < 0:
                 break
-            if re.match(r'<br\b', markup[i:j + 1], re.I):
+            if re.match(r'<(?:br|cell)\b', markup[i:j + 1], re.I):
                 # a line break ends the word, and the line: an anchor at a
                 # verse line's end went on past it, to the next line's first
                 # word - and to the next page when that started one (bug hunt
-                # 37.5). Before the break it stays on its own line.
+                # 37.5). Before the break it stays on its own line. A table
+                # cell's edge likewise: `point{#x} | Harbor` put the anchor
+                # after "Harbor", in the next cell (39.12).
                 return markup[:i] + tag + markup[i:]
             i = j + 1
             continue
@@ -6634,7 +6735,8 @@ def _index_run(flowables, preset):
     return ColumnRun(flowables, gap, rule=False, balance=True)
 
 
-def _matter_page(heading, text, fonts, st, smartquotes, style='body', unlink=None):
+def _matter_page(heading, text, fonts, st, smartquotes, style='body', unlink=None,
+                 pageref=None):
     """Flowables for one front/back matter page. Caller handles page breaks.
 
     `unlink` drops in-book links with no destination, exactly as the chapters get
@@ -6642,6 +6744,9 @@ def _matter_page(heading, text, fonts, st, smartquotes, style='body', unlink=Non
     page listing `[The Salt Road](#the-salt-road)` is the common case — and an
     anchor left stale by a renamed chapter is fatal to ReportLab, so it has to be
     caught here as well or the whole PDF dies on the front matter.
+
+    `pageref` prints a `{page: name}` (see `_build_story`): a foreword's "See
+    page {page: map}" printed "See page ." (bug hunt 39.6).
     """
     # paragraphs as matter.blocks splits them, for the EPUB too
     blocks = _matter.blocks(text, style)
@@ -6650,7 +6755,10 @@ def _matter_page(heading, text, fonts, st, smartquotes, style='body', unlink=Non
     heading = _esc_markup(heading or '')
 
     def _md(s):
-        markup = _ms_inline(s, smartquotes)
+        markup = _ms_inline_raw(s, smartquotes)
+        if pageref and '<pageref ' in markup:
+            markup = pageref(markup)
+        markup = _ms_strip_index(markup)
         return unlink(markup) if unlink else markup
 
     out = [BlankMarker()]
@@ -6758,6 +6866,13 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
     manuscript = dict(manuscript)
     targets = _ms_targets(manuscript['chapters'])
     manuscript['chapters'] = _apply_page_refs(manuscript['chapters'], targets, refs, meta)
+
+    def matter_pageref(markup):
+        # a matter page's `{page: name}`, printed as a chapter's is (39.6)
+        return _MS_PAGEREF_TAG_RE.sub(
+            lambda m: (f'<a href="#{m.group(1)}">'
+                       f'{(refs or {}).get(m.group(1)) or _REF_PLACEHOLDER}</a>'
+                       if m.group(1) in targets['where'] else '??'), markup)
     manuscript['chapters'] = _apply_note_markers(manuscript['chapters'], preset,
                                                  measure=fn_measure)
     manuscript['chapters'], ix_marks = _apply_index_markers(manuscript['chapters'], meta)
@@ -6852,7 +6967,7 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
         story.extend(_matter_page(_matter.heading(_sec, meta.get('author', '')),
                                   meta[_sec['key']].strip(),
                                   fonts, st, sq, _sec['style'],
-                                  unlink=matter_unlink))
+                                  unlink=matter_unlink, pageref=matter_pageref))
 
     # ---- body ----
     c  = preset['chapter']
@@ -7042,9 +7157,12 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
                 if not opened:
                     opened = True
                 blk_meta = block[2] if len(block) > 2 else {}
-                story.extend(_pos_flows(
-                    _render_doc_block(val, preset, fonts, st, avail_w,
-                                      hyph=hyph, block_meta=blk_meta), idx, bi))
+                flows = _render_doc_block(val, preset, fonts, st, avail_w,
+                                          hyph=hyph, block_meta=blk_meta)
+                for fl in flows:
+                    if isinstance(fl, BleedPlate):
+                        fl.fn_ch = idx      # whose notes its caption cites (39.5)
+                story.extend(_pos_flows(flows, idx, bi))
                 flush_next = True
             else:
                 if not opened:
@@ -7104,7 +7222,7 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
         story.extend(_matter_page(_matter.heading(_sec, _author),
                                   meta[_sec['key']].strip(),
                                   fonts, st, sq, _sec['style'],
-                                  unlink=matter_unlink))
+                                  unlink=matter_unlink, pageref=matter_pageref))
 
     # The index closes the book: nothing follows it, so its own length moves
     # no page it lists.
@@ -7224,6 +7342,22 @@ def _notes_not_drawn(flow, drawn):
     return [key for key in flow if len(key) == 2 and key not in seen]
 
 
+def _pages_of_cited_notes(pages, chapters):
+    """A note cited only from inside another ("See also [^b].") goes on the
+    citing note's page, straight after it. Only the body's references are
+    links a measuring pass can find, so it had no page: its number printed
+    in the first note, its text nowhere, and preflight blamed a lack of
+    pages (bug hunt 39.4). Notes are numbered in that order already (a
+    cited one after its citer), so one pass in number order follows chains."""
+    for i, ch in enumerate(chapters, start=1):
+        for note in ch.get('notes') or []:
+            at = pages.get((i, note['n']))
+            if at is None:
+                continue
+            for m in _NOTE_MARK_RE.finditer(note.get('text') or ''):
+                pages.setdefault((i, int(m.group(1))), at)
+
+
 def _resolve_footnotes(build, chapters, preset, fonts, st, avail_w, text_h,
                        passes=3, probe=None):
     """Work out what to keep free at the foot of each page, and what goes there.
@@ -7251,7 +7385,16 @@ def _resolve_footnotes(build, chapters, preset, fonts, st, avail_w, text_h,
             if probe:
                 # opening paragraphs report themselves; links cover the rest
                 for key, page in probe.items():
-                    pages.setdefault(key, page)
+                    if isinstance(key, tuple) and key in pages:
+                        # the note goes with its first citation: the same
+                        # note cited again pages later had the later link
+                        # win over the opener's earlier page (bug hunt 39.2)
+                        pages[key] = min(pages[key], page)
+                    else:
+                        pages.setdefault(key, page)
+            for key in pages.pop('#plated', None) or ():
+                pages.pop(key, None)        # set on the plate itself (39.5)
+            _pages_of_cited_notes(pages, chapters)
         finally:
             try:
                 os.remove(tmp)
@@ -8082,6 +8225,14 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
 
     # page references (#74 Phase 5b): what the last pass found, for the next
     has_refs, dead_refs = _page_refs_wanted(manuscript['chapters'], meta)
+    # the Book settings' matter pages print page references too (39.6)
+    _m_known = _ms_targets(manuscript['chapters'])['where']
+    for _sec in _matter.present(meta):
+        for _m in _MS_PAGEREF_TAG_RE.finditer(_ms_inline_raw(meta[_sec['key']], False)):
+            if _m.group(1) in _m_known:
+                has_refs = True
+            else:
+                dead_refs.append('#' + _m.group(1))
     found_refs = {'refs': None}
 
     def _refs_of(doc):
@@ -8109,6 +8260,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
             d._fn_reserve, d._fn_assign = reserve, assign
             d.build(story)
             probe['#noteless'] = d._noteless
+            probe['#plated'] = set(d._plated)
             return tmp
         found_reserve, found_assign, homeless, pieces = _resolve_footnotes(
             _measure, manuscript['chapters'], preset, fonts, st, avail_w, text_h,
@@ -8257,6 +8409,10 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         # blocks whose closing ~~~ is missing: [(line, type)] (closed at the
         # next opening fence or chapter heading, or the end of the book)
         'blocks_unclosed': list(manuscript.get('blocks_unclosed') or []),
+        # notes defined twice / never defined / never cited, and anchors
+        # written twice (39.1, 39.9, 39.13); the page references' own row is
+        # `dead_links`
+        'ref_issues':     dict(manuscript.get('ref_issues') or {}, pagerefs=[]),
         'scene_image_missing': scene_image_missing(preset),
         # a page background printed only with bleed (or on screen): its
         # picture gone or unreadable leaves the colour, or white, unannounced

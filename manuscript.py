@@ -587,6 +587,13 @@ def _walk_block_texts(blocks):
                         blocks[i] = cur[:2] + (attrs,) + tuple(cur[3:])
                     yield _set, _model_get(blocks[i][2]['_statblock'], path)
                 continue
+            if meta.get('_caption'):
+                # a table's caption, above its rows: read first (39.3). As
+                # for a stat block, the shared attrs dict is never edited.
+                def _set(new, i=i):
+                    cur = blocks[i]
+                    blocks[i] = cur[:2] + (dict(cur[2], _caption=new),) + tuple(cur[3:])
+                yield _set, meta['_caption']
             for j in range(len(block[1])):
                 # Read the block back out of `blocks` rather than closing over the
                 # one captured at the start: a doc_block with two lines to rewrite
@@ -726,11 +733,18 @@ def _number_notes(chapter):
     """
     defs = chapter.pop('note_defs', {}) or {}
     seen, notes = {}, []
+    # what preflight names (39.1, 39.13): a label defined twice, one cited but
+    # never defined (a typo prints "[no note text]"), one defined but never
+    # cited (it prints as a numbered note nothing points at)
+    issues = {'duplicate': list(dict.fromkeys(chapter.pop('note_dups', []))),
+              'undefined': [], 'unused': []}
 
     def renumber(text):
         def sub(m):
             label = m.group(1)
             if label not in seen:
+                if label not in defs:
+                    issues['undefined'].append(label)
                 seen[label] = len(seen) + 1
                 notes.append({'n': seen[label], 'label': label,
                               'text': defs.get(label, '')})
@@ -758,10 +772,12 @@ def _number_notes(chapter):
         if orphan is None:
             break
         seen[orphan] = len(seen) + 1
+        issues['unused'].append(orphan)
         notes.append({'n': seen[orphan], 'label': orphan, 'text': defs[orphan]})
 
     if notes:
         chapter['notes'] = notes
+    return issues
 
 
 def _byline_split_at(title_line):
@@ -889,6 +905,11 @@ def parse_markdown(raw, smartquotes=True):
         nonlocal note_label, note_buf
         if note_label is not None:
             body = ' '.join(s.strip() for s in note_buf).strip()
+            if note_label in cur['note_defs']:
+                # the later one still wins, as it always has, but preflight
+                # names the label: silently printing one of two texts left the
+                # author no way to tell which (bug hunt 39.1)
+                cur.setdefault('note_dups', []).append(note_label)
             cur['note_defs'][note_label] = _inline(body, smartquotes)
             note_label, note_buf = None, []
 
@@ -956,6 +977,14 @@ def parse_markdown(raw, smartquotes=True):
             # printed, so an anchor, index entry or note in them would point
             # at nothing (an unresolved PDF destination stops the build)
             block_buf[:] = [(k, _PAGE_ALT_DROP_RE.sub('', t)) for k, t in block_buf]
+        if block_type == 'table' and str(block_attrs.get('caption') or '').strip():
+            # the caption read as the chapter's own text, so a note cited in
+            # it is numbered with the rest and an anchor or page reference in
+            # it is planted: inlined only when drawn, `[^x]` there printed
+            # nothing in either book (bug hunt 39.3). Read with smart
+            # punctuation off, as the builders always read a caption.
+            block_attrs = dict(block_attrs,
+                               _caption=_inline(block_attrs['caption'].strip(), False))
         if block_buf or block_type:
             blk = ('doc_block', list(block_buf))
             if block_type:
@@ -1103,11 +1132,49 @@ def parse_markdown(raw, smartquotes=True):
     flush_para()
 
     chapters = [c for c in chapters if c['blocks'] or c['title']]
-    for c in chapters:
-        _number_notes(c)
+    note_issues = []
+    for n, c in enumerate(chapters, 1):
+        for kind, labels in _number_notes(c).items():
+            note_issues += [(n, kind, label) for label in labels]
     out = {'chapters': chapters}
     if unclosed:
         out['blocks_unclosed'] = unclosed
+    # Read here, before a builder turns the neutral tags into its own: app.py
+    # hands one parse to both, and the PDF build rewrites the page references
+    # in place (39.9, 39.10, 39.13)
+    out['ref_issues'] = _ref_issues(chapters, note_issues)
+    return out
+
+
+def _ref_issues(chapters, note_issues):
+    """What preflight says about notes and link targets: `{'notes': [(chapter
+    no., 'duplicate'|'undefined'|'unused', label)], 'anchors': [(name,
+    [chapter no., …])], 'pagerefs': [name, …]}` - every `{#name}` written more
+    than once (or clashing with a chapter or heading's own name: only the
+    first lands, the rest print nothing), and every `{page: name}` that names
+    nothing (it prints "??")."""
+    out = {'notes': note_issues, 'anchors': [], 'pagerefs': []}
+    if not any(('<anchor ' in t or '<pageref ' in t)
+               for c in chapters for _s, t in _walk_block_texts(list(c.get('blocks', [])))):
+        return out
+    targets = book_targets(chapters)
+    written, missing = {}, []
+
+    def look(text, ch):
+        for m in ANCHOR_TAG_RE.finditer(text):
+            written.setdefault(m.group(1), []).append(ch_no[id(ch)])
+        for m in PAGEREF_TAG_RE.finditer(text):
+            if m.group(1) not in targets['where'] and m.group(1) not in missing:
+                missing.append(m.group(1))
+        return text
+    ch_no = {id(ch): n for n, ch in enumerate(chapters, 1)}
+    map_block_texts(chapters, look)
+    own = set(targets['own'])
+    for name, where in written.items():
+        if len(where) > 1 or name not in own:
+            # not in `own`: a chapter or a heading took the name first
+            out['anchors'].append((name, where))
+    out['pagerefs'] = missing
     return out
 
 

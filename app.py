@@ -1419,6 +1419,54 @@ def _missing_checks(figures=(), cover_fonts=(), design_missing=(), template_gone
     return out
 
 
+def _ref_issue_checks(issues):
+    """Preflight rows for `manuscript._ref_issues`: notes defined twice, cited
+    but never defined, or defined but never cited; anchors written twice; and
+    page references to nothing (bug hunt 39.1, 39.9, 39.10, 39.13)."""
+    issues = issues or {}
+    rows = []
+
+    def listed(items, limit=4):
+        items = list(items)
+        more = len(items) - limit
+        return ', '.join(items[:limit]) + (f' (+{more} more)' if more > 0 else '')
+
+    by_kind = {}
+    for n, kind, label in issues.get('notes') or []:
+        by_kind.setdefault(kind, []).append(f'[^{label}] in chapter {n}')
+    if by_kind.get('duplicate'):
+        rows.append({'label': 'Notes', 'ok': False, 'detail': (
+            f'{len(by_kind["duplicate"])} note(s) are defined twice, and only the last '
+            f'definition prints: {listed(by_kind["duplicate"])} - delete one, or give '
+            'it a label of its own')})
+    if by_kind.get('undefined'):
+        rows.append({'label': 'Notes', 'ok': False, 'detail': (
+            f'{len(by_kind["undefined"])} note(s) are cited but never defined, so they '
+            f'print "[no note text]": {listed(by_kind["undefined"])} - check the label\'s '
+            'spelling, or add its [^label]: line')})
+    if by_kind.get('unused'):
+        rows.append({'label': 'Notes', 'ok': False, 'detail': (
+            f'{len(by_kind["unused"])} note(s) are defined but never cited, so they print '
+            f'with a number nothing points at: {listed(by_kind["unused"])} - cite it, or '
+            'delete it')})
+    anchors = issues.get('anchors') or []
+    if anchors:
+        shown = [f'{{#{name}}} (chapter{"s" if len(set(where)) > 1 else ""} '
+                 f'{", ".join(str(w) for w in dict.fromkeys(where))})'
+                 for name, where in anchors]
+        rows.append({'label': 'Anchors', 'ok': False, 'detail': (
+            f'{len(anchors)} anchor name(s) are used more than once, or are already a '
+            f'chapter\'s or heading\'s name, so links land on the first only: '
+            f'{listed(shown)} - give each a name of its own')})
+    refs = issues.get('pagerefs') or []
+    if refs:
+        rows.append({'label': 'Page references', 'ok': False, 'detail': (
+            f'{len(refs)} {{page: …}} reference(s) name nothing in the book and print '
+            f'"??": {listed("#" + r for r in refs)} - check the anchor spelling, or the '
+            'chapter title it was made from')})
+    return rows
+
+
 def _preflight(build_result, preset, page_count, paper=None, binding=None, retailer=None):
     """Return a list of preflight check dicts: {label, ok, detail}.
 
@@ -1489,6 +1537,8 @@ def _preflight(build_result, preset, page_count, paper=None, binding=None, retai
                        + (f' (+{more} more)' if more > 0 else '') +
                        '. Each was ended at the next block, chapter heading or the end of '
                        'the book - add its closing ~~~ where it should end.')})
+
+    checks += _ref_issue_checks(build_result.get('ref_issues'))
 
     dead = build_result.get('dead_links') or []
     if dead:
@@ -1675,6 +1725,10 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
     except Exception:
         logging.exception('EPUB preflight failed')
         return None
+    if ms is not None:
+        # the file alone can't show these: a `{page: x}` to nothing went in
+        # as plain "??", not a link the check below could find (39.10)
+        checks += _ref_issue_checks(ms.get('ref_issues'))
     if ms is not None and fixed_epub.wanted(meta):
         try:
             checks += fixed_epub.notes(ms, meta, preset)
