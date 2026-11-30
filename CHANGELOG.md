@@ -8,6 +8,81 @@ line here.
 
 ---
 
+## 1.16.4 — 30 November 2026
+
+A bug-fix release: round nine of the bug hunt, covering tables and lists,
+notes and cross-references, and style settings that one output ignored or
+that could stop a build.
+
+### Fixed
+
+**Since 1.16.3**
+
+- Bold italic around part of a link (`***[Map***](url)`) builds correctly in
+  the PDF and the ebook.
+- 16-bit pictures keep their full tonal range instead of being stretched to
+  their brightest pixel.
+- An anchor just before a line break stays on its own line.
+- Books with a page background build faster: the picture is read once and
+  shared by every page.
+- A damaged PNG or animated picture is caught on upload, including cover art.
+- Alt text imported from Word on several lines no longer breaks the figure.
+- An escaped `\]` in a byline no longer ends it early.
+- A figure just under 200 dpi is flagged as soft rather than rounded up.
+
+**Tables and lists**
+
+- A table with a very narrow column builds instead of failing.
+- A header too tall to repeat with a row under it prints once, on the
+  first page, instead of on every page.
+- A table caption no longer pushes a table that could split onto the next
+  page.
+- `header="N"` gives a table N header rows, and Word's repeating header rows
+  are kept on import.
+- Empty table rows are kept, and the ebook keeps the table's column widths.
+- Word list numbering that starts part-way is kept, and an empty numbered
+  item keeps its number.
+- Numbered list markers line up on one indent in the PDF.
+- Pasting a table into Rich mode keeps its cells, and Rich mode shows a
+  list's real numbering.
+
+**Notes and cross-references**
+
+- The checks name notes defined twice, cited but never defined, or defined
+  but never cited, anchors used twice, and page references that point
+  nowhere (in an ebook-only build too).
+- Notes in table captions are numbered and printed in both books.
+- A note cited in a chapter's decorative opening and again later prints
+  with the opening; a note cited from another note, or in a full-bleed
+  picture's caption, prints on the right page.
+- Page references in the pages set in Book settings print the page.
+- Note links no longer clash with your own `{#note-…}` anchors.
+- Drop caps, raised initials and small-caps openings keep their links.
+- An anchor in a table cell lands in that cell.
+- Rich mode keeps a link around a page-reference chip.
+
+**Settings**
+
+- A very large cover title size no longer hangs the cover preview or build.
+- A drop cap deeper than the page can hold, or too wide for the column, is
+  made smaller to fit instead of stopping the build.
+- A lead-in word count saved as `4.0` works.
+- A part divider sunk almost to the bottom of the page keeps its number and
+  title on the divider page.
+- A folio or running-head gap wider than its margin no longer puts the page
+  numbers or heads off the page.
+- The checks for a page-by-page ebook name a missing page background.
+- Book settings explains when the chosen style starts chapters on any page,
+  rather than promising right-hand starts.
+- The style editor shows the footnote spacing the book actually uses, so
+  saving a style without changes no longer moves its footnotes.
+- The ebook uses the style's default figure width and alignment.
+- The ebook's Notes page names an untitled chapter as its opener does
+  (`Book 1`, not `Chapter 2`).
+- A package for IngramSpark or another printer is no longer failed on KDP's
+  page-count limits; KDP's range is shown as a guide.
+- A cover emblem saved in the second slot reopens there.
+
 ## 1.16.3 — 29 November 2026
 
 A bug-fix release: round eight of the bug hunt, covering saving, pictures,
