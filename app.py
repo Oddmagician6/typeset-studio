@@ -1743,7 +1743,16 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
     if ms is not None:
         # the file alone can't show these: a `{page: x}` to nothing went in
         # as plain "??", not a link the check below could find (39.10)
-        checks += _ref_issue_checks(ms.get('ref_issues'))
+        issues = dict(ms.get('ref_issues') or {})
+        try:                                 # and the Book settings pages' (41.12)
+            gone = epub.matter_pageref_misses(ms, meta, preset)
+        except Exception:
+            logging.exception('matter page reference check failed')
+            gone = []
+        if gone:
+            issues['pagerefs'] = list(issues.get('pagerefs') or []) + [
+                n for n in gone if n not in (issues.get('pagerefs') or [])]
+        checks += _ref_issue_checks(issues)
     if ms is not None and fixed_epub.wanted(meta):
         try:
             checks += fixed_epub.notes(ms, meta, preset)

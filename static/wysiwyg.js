@@ -553,6 +553,7 @@
         if (runs.length) blocks.push({ runs: runs });
         cur = [];
       };
+      var inCell = 0;               // inside a pasted table cell
       var walk = function (node, bold, italic, link, keepNbsp) {
         node.childNodes.forEach(function (child) {
           if (child.nodeType === 3) {
@@ -591,14 +592,23 @@
               && /^T[DH]$/.test(child.previousElementSibling.tagName))
             cur.push({ text: ' | ', bold: false, italic: false, link: '' });
           var block = PASTE_BLOCK_RE.test(child.tagName);
+          // a cell's own paragraphs stay in the cell: each started a block,
+          // so `<td><p>North</p></td>` pasted its row as three (bug hunt 41.7)
+          if (block && inCell) {
+            block = false;
+            if (child.previousElementSibling) cur.push({ text: ' ', bold: false, italic: false, link: '' });
+          }
           if (block) flush();
+          var cell = /^T[DH]$/.test(child.tagName);
           var href = link;
           if (child.tagName === 'A') {
             var h = (child.getAttribute('href') || '').trim();
             if (LINK_TARGET_RE.test(h)) href = h;
           }
+          if (cell) inCell++;
           walk(child, boldOf(child, bold), italicOf(child, italic), href,
                keepNbsp || !!(child.dataset && child.dataset.nbsp));
+          if (cell) inCell--;
           if (block) flush();
         });
       };

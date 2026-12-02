@@ -231,6 +231,7 @@ EXPECT = {
     'bh38-paste-row': '# One\n\n~~~ table\nRegion | Count\nSouth | 4\nNorth | 12\n~~~\n',
     'bh38-list-markers': 'num li 4 / num li 4 / bullet -',
     'bh39-pageref-in-link': '# One\n\n[compare {page: appendix} here](#map) and [the {#vault} door](#map) now\n',
+    'bh41-paste-cell-paras': '# One\n\n~~~ table\nRegion | Count\nSouth | 4\nNorth | 12 est.\n~~~\n',
     'bh33-span-sentinel': json.dumps('# One\n\na 0 b *c 0* **d**\n', ensure_ascii=False),
 }
 

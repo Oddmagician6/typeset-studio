@@ -8,6 +8,7 @@ import bisect
 import html
 import io
 import os
+import math
 import re
 import threading
 import uuid
@@ -300,10 +301,33 @@ def _matter_pagerefs(markup):
     the target's name, or "??". Stripped before, a foreword's "See page
     {page: map}" read "See page ." (bug hunt 39.6)."""
     labels = getattr(_BUILD, 'ref_labels', None) or {}
-    return _MS_PAGEREF_TAG_RE.sub(
-        lambda m: (f'<a href="#{m.group(1)}">'
-                   f'{html.escape(labels[m.group(1)], quote=False)}</a>'
-                   if m.group(1) in labels else '??'), markup)
+    opens = [a.start() for a in re.finditer(r'<a[\s>]', markup)]
+    closes = [a.start() for a in re.finditer('</a>', markup)]
+
+    def ref(m):
+        name = m.group(1)
+        if name not in labels:
+            return '??'
+        label = html.escape(labels[name], quote=False)
+        # inside a link already: its words only, as in a chapter (bug hunt 41.11)
+        if bisect.bisect_left(opens, m.start()) > bisect.bisect_left(closes, m.start()):
+            return label
+        return f'<a href="#{name}">{label}</a>'
+    return _MS_PAGEREF_TAG_RE.sub(ref, markup)
+
+
+def matter_pageref_misses(ms, meta, preset):
+    """The `{page: name}`s on the Book settings pages that name nothing in the
+    book: they print "??", and the EPUB preflight only had the chapters'
+    (bug hunt 41.12)."""
+    names = []
+    for sec in _matter.present(meta or {}):
+        markup = _ms_inline(meta[sec['key']], False)
+        names += [n for n in _MS_PAGEREF_TAG_RE.findall(markup) if n not in names]
+    if not names:
+        return []
+    _, hrefs = _apply_page_refs((ms or {}).get('chapters') or [], meta, preset or {})
+    return [n for n in names if n not in hrefs]
 
 
 # The book's language (23.5): every book said it was English, so a French one
@@ -893,7 +917,10 @@ def _figure_html(caption_paras, attrs, figures, fig=None):
     # the block's own width and alignment, else the style's, as the PDF has
     # them: the EPUB read the block alone, and a figure the style set at 30%
     # on the right filled the measure, centred (bug hunt 40.11)
-    width = str(attrs.get('width', '') or fig.get('width', '') or '').strip()
+    full = str(attrs.get('full', '')).strip().lower() in ('1', 'yes', 'true', 'page', 'bleed')
+    # (the style's width is an inline figure's: a full-page plate is page-sized
+    # in the PDF, and the default shrank it to a strip - bug hunt 41.10)
+    width = str(attrs.get('width', '') or ('' if full else fig.get('width', '')) or '').strip()
     align = str(attrs.get('align', '') or fig.get('align', '') or '').strip().lower()
     style = ''
     if width:
@@ -902,8 +929,7 @@ def _figure_html(caption_paras, attrs, figures, fig=None):
         except (TypeError, ValueError):
             style = ''
     # a page of its own, inside the margins or to the edge (a reader has no bleed)
-    cls = 'figure figure-full' if str(attrs.get('full', '')).strip().lower() \
-        in ('1', 'yes', 'true', 'page', 'bleed') else 'figure'
+    cls = 'figure figure-full' if full else 'figure'
     if style and cls == 'figure figure-full':
         # a page of its own: its width is a limit, not a size. A fixed width
         # with the 92vh height cap squashed a tall portrait (bug hunt 35.12)
@@ -981,9 +1007,11 @@ def _table_shares(raw, cols):
         shares = [max(0.0, float(v)) for v in re.split(r'[,\s]+', raw) if v]
     except ValueError:
         return None
-    if not shares or sum(shares) <= 0:
+    if not shares or not all(math.isfinite(v) for v in shares):
         return None
     shares = (shares + [shares[-1]] * cols)[:cols]
+    if sum(shares) <= 0:                     # e.g. "0,0,1" on two columns
+        return None
     return [s / sum(shares) for s in shares]
 
 

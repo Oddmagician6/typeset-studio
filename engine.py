@@ -3451,7 +3451,8 @@ class BookDoc(BaseDocTemplate):
         self._fn_assign   = {}
         self._fn_flow     = {}
         self._fn_drawn    = set()   # notes actually set on a page
-        self._plated      = set()   # notes a bleed plate sets in its caption band
+        self._plated      = {}      # notes a bleed plate sets in its caption band -> its page
+        self._fn_cites    = {}      # note -> the notes its own text cites
         self._index_hits  = []      # (marker key, page) as each index marker is set
         self._anchor_hits = {}      # link target -> the page it was first set on
         self._pos_hits    = {}      # (chapter, block) -> the page it was first set on
@@ -4201,10 +4202,13 @@ def _opening_para(text, st, preset, fonts, hyph=None):
         marks.append(AnchorMark(_ANCHOR_DRAW_RE.findall(text)))
     if style in ('dropcap', 'raised_initial'):
         # the initial is drawn as plain letters: a link it opens starts again
-        # with the words after it
-        k = len(plain) - len(plain.lstrip(_LINK_O))
-        cap, rest = _split_initial(plain[k:])
-        rest = _restore_links([plain[:k] + rest], opens)[0]
+        # with the words after it. A link opening after the opening quote
+        # (`“[Harbor](…)`) is lifted out in front too: the initial took its
+        # mark for the letter and the link was lost (bug hunt 41.6)
+        lead = re.match(r'[\s{}{}]*'.format(re.escape(_INITIAL_OPENERS), _LINK_O), plain).group(0)
+        k = lead.count(_LINK_O)
+        cap, rest = _split_initial(lead.replace(_LINK_O, '') + plain[len(lead):])
+        rest = _restore_links([_LINK_O * k + rest], opens)[0]
         # a link that was the initial alone is empty now; one that starts
         # with a space has it moved out in front, where lstrip finds it
         rest = re.sub(r'^(<a href="[^"]*">)(\s+)', r'\2\1',
@@ -4450,13 +4454,15 @@ class _TallRowTable(Table):
 
     A repeating header so tall that no body row fits beneath it on a fresh page
     can't repeat at all: the table then splits as if the header didn't repeat
-    (it prints once, at the start) rather than abort the build."""
+    rather than abort the build. Only there: the rows after it repeat the
+    header again (`_reheaded`)."""
     _ts_refused = None
+    _ts_src = None              # (the whole table, the row this part starts at)
 
     def split(self, availWidth, availHeight):
         parts = Table.split(self, availWidth, availHeight)
         if parts:
-            return parts
+            return self._reheaded(parts, availWidth)
         if self._ts_refused is not None and availHeight >= self._ts_refused - 0.5:
             repeat = self.repeatRows
             tries = [(repeat, 1)] + ([(0, 0), (0, 1)] if repeat else [])
@@ -4469,9 +4475,36 @@ class _TallRowTable(Table):
                 for p in parts:
                     p.splitInRow = 0
                 if parts:
-                    return parts
+                    return self._reheaded(parts, availWidth)
         self._ts_refused = availHeight
         return []
+
+    def _reheaded(self, parts, availWidth):
+        """A split whose continuation lacks the repeating header, made at a row
+        boundary: the continuation is cut again from the whole table at the
+        same row with the header on. Made without it, it never repeated again,
+        however short the rows after the difficult one (bug hunt 41.9)."""
+        src, off = self._ts_src or (self, 0)
+        repeat = src.repeatRows
+        if not repeat or len(parts) != 2 or parts[1].repeatRows:
+            return parts
+        nrep = repeat if isinstance(repeat, int) else max(repeat) + 1
+        k = len(parts[0]._cellvalues)
+        if k + len(parts[1]._cellvalues) != len(self._cellvalues):
+            return parts                     # split inside a row: left as it is
+        at = off + k
+        if at <= nrep:                       # still in the header: later, then
+            parts[1]._ts_src = (src, at)
+            return parts
+        try:
+            again = Table.split(src, availWidth, sum(src._rowHeights[:at]) + 0.5)
+        except Exception:
+            return parts
+        if len(again) == 2 and len(again[0]._cellvalues) == at:
+            again[1].splitInRow = 0
+            return [parts[0], again[1]]
+        parts[1]._ts_src = (src, at)
+        return parts
 
 
 def _render_telegram_block(block_paras, attrs, db, fonts, st, avail_w, hyph,
@@ -4910,7 +4943,17 @@ class BleedPlate(Flowable):
             if not found and getattr(self, 'fn_ch', None) is not None:
                 found = [(self.fn_ch, int(n)) for n in _NOTE_SUPER_RE.findall(text)]
             keys += [k for k in found if k not in keys]
-        doc._plated.update(keys)
+        # a note already set (at an earlier citation in the prose, or on an
+        # earlier plate) stays there: each plate set the whole note again
+        # and the planner took it from its first citation (bug hunt 41.5);
+        # and a note cited only from a plated note goes with it, or nothing
+        # set it (41.4)
+        keys = [k for k in keys if k not in doc._fn_drawn]
+        for k in keys:
+            keys += [c for c in doc._fn_cites.get(k, ()) if c not in keys
+                     and c not in doc._fn_drawn]
+        for k in keys:
+            doc._plated.setdefault(k, doc.page)
         return [(k, doc._fn_flow[k]) for k in keys if k in doc._fn_flow]
 
 
@@ -5412,8 +5455,9 @@ def _table_widths(measured, attrs, target_w, size, pad):
             shares = [max(0.0, float(v)) for v in re.split(r'[,\s]+', raw) if v]
         except ValueError:
             shares = []
-        if shares and sum(shares) > 0:
+        if shares and all(math.isfinite(v) for v in shares):
             shares = (shares + [shares[-1]] * cols)[:cols]
+        if shares and sum(shares) > 0 and all(math.isfinite(v) for v in shares):
             return _floor_widths([target_w * s / sum(shares) for s in shares],
                                  target_w, pad + size)
 
@@ -6658,7 +6702,9 @@ def _pos_flows(flows, idx, bi):
     """Mark the first of a block's flowables with its place; returns them."""
     # not on a break, which is taken without being drawn, or on the space
     # before a figure, which can end a page the figure doesn't fit on
-    real = [g for g in flows if not isinstance(g, (SideBreak, PageBreak, Spacer))]
+    # - nor on a caption's room check, which records the page before the
+    # break it may make (bug hunt 41.8)
+    real = [g for g in flows if not isinstance(g, (SideBreak, PageBreak, Spacer, _CaptionRoom))]
     f = real[0] if real else None
     # a KeepTogether is taken apart before anything is drawn: the mark goes
     # on what it holds
@@ -7420,6 +7466,18 @@ def _pages_of_cited_notes(pages, chapters):
                 pages.setdefault((i, int(m.group(1))), at)
 
 
+def _note_cites(chapters):
+    """{(chapter, n): [(chapter, m), ...]}: the notes each note's own text
+    cites ("See also [^b].")."""
+    out = {}
+    for i, ch in enumerate(chapters, start=1):
+        for note in ch.get('notes') or []:
+            cited = [(i, int(m.group(1))) for m in _NOTE_MARK_RE.finditer(note.get('text') or '')]
+            if cited:
+                out[(i, note['n'])] = cited
+    return out
+
+
 def _resolve_footnotes(build, chapters, preset, fonts, st, avail_w, text_h,
                        passes=3, probe=None):
     """Work out what to keep free at the foot of each page, and what goes there.
@@ -7454,8 +7512,11 @@ def _resolve_footnotes(build, chapters, preset, fonts, st, avail_w, text_h,
                         pages[key] = min(pages[key], page)
                     else:
                         pages.setdefault(key, page)
-            for key in pages.pop('#plated', None) or ():
-                pages.pop(key, None)        # set on the plate itself (39.5)
+            for key, at in (pages.pop('#plated', None) or {}).items():
+                # set on the plate itself (39.5), unless the prose cites it
+                # first: it stays with that citation (41.5)
+                if pages.get(key, at) >= at:
+                    pages.pop(key, None)
             _pages_of_cited_notes(pages, chapters)
         finally:
             try:
@@ -8278,6 +8339,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
     foot_notes = (preset.get('endnotes', {}).get('placement', 'end') == 'foot'
                   and any(ch.get('notes') for ch in manuscript['chapters']))
     fn_reserve, fn_assign, unplaced_notes = {}, {}, []
+    fn_cites = _note_cites(manuscript['chapters']) if foot_notes else {}
     fn_flow = _footnote_flowables(manuscript['chapters'], preset, fonts, st)         if foot_notes else {}
 
     def _make_doc(path):
@@ -8285,6 +8347,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
                       bleed=BLEED_IN * inch if bleed_on else 0,
                       title=meta.get('title', ''), author=meta.get('author', ''))
         doc._fn_reserve, doc._fn_assign, doc._fn_flow = fn_reserve, fn_assign, fn_flow
+        doc._fn_cites = fn_cites
         if press:
             doc._press_canvas = _press_canvasmaker(*doc.pagesize, colour=colour)
         elif screen:
@@ -8332,7 +8395,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
             d._fn_reserve, d._fn_assign = reserve, assign
             d.build(story)
             probe['#noteless'] = d._noteless
-            probe['#plated'] = set(d._plated)
+            probe['#plated'] = dict(d._plated)
             return tmp
         found_reserve, found_assign, homeless, pieces = _resolve_footnotes(
             _measure, manuscript['chapters'], preset, fonts, st, avail_w, text_h,

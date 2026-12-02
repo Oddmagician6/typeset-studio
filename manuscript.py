@@ -977,7 +977,11 @@ def parse_markdown(raw, smartquotes=True):
             # printed, so an anchor, index entry or note in them would point
             # at nothing (an unresolved PDF destination stops the build)
             block_buf[:] = [(k, _PAGE_ALT_DROP_RE.sub('', t)) for k, t in block_buf]
-        if block_type == 'table' and str(block_attrs.get('caption') or '').strip():
+        if block_type == 'table' and str(block_attrs.get('caption') or '').strip() \
+                and any(c.strip() for _, t in block_buf if t for c in t.split(CELL_SEP)):
+            # (a table with no cells is never drawn, caption and all, so its
+            # caption's anchor must not be planted either: a page reference
+            # to it stopped the PDF build - bug hunt 41.1)
             # the caption read as the chapter's own text, so a note cited in
             # it is numbered with the rest and an anchor or page reference in
             # it is planted: inlined only when drawn, `[^x]` there printed
@@ -1685,7 +1689,7 @@ def table_header_rows(attrs, nrows):
     raw = str((attrs or {}).get('header', 'yes')).strip().lower()
     if raw in ('no', 'false', '0', 'none'):
         return 0
-    n = int(raw) if raw.isdigit() else 1
+    n = int(raw) if raw.isascii() and raw.isdigit() else 1
     return max(0, min(n, nrows - 1))
 
 

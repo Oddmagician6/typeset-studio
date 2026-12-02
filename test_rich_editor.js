@@ -495,6 +495,15 @@ f.onload = function () {
     loadMd('# One\n\n[compare {page: appendix} here](#map) and [the {#vault} door](#map)\n');
     caret(q('.wb-para'), true); type(' now'); return getMd();
   });
+  // ---- bug hunt round 10, section 41: regressions from 1.16.4
+  run('bh41-paste-cell-paras', function () {
+    // a pasted row whose cells hold paragraphs stays one row
+    loadMd('# One\n\n~~~ table\nRegion | Count\nSouth | 4\n~~~\n');
+    var row = rich.querySelectorAll('.wb-doc[data-btype="table"] .wb-doc-para')[1];
+    caret(row, true); enter();
+    paste('<table><tr><td><p>North</p></td><td><p>12</p><p>est.</p></td></tr></table>', 'North\t12 est.');
+    return getMd();
+  });
   run('bh33-span-sentinel', function () {
     // the emphasis parser's own sentinel, typed as text, stays text
     loadMd('# One\n\na 0 b *c 0* **d**\n');
