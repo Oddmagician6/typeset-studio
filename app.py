@@ -7779,7 +7779,7 @@ def build_print_package(proj, scope='print'):
                 logging.exception('Rendering the wrap design front for the package failed')
                 meta = dict(meta, cover_image='', cover_mode='none')
             g = engine.wrap_geometry(dims)
-            wrap_design.build_pdf(design, dims, wrap)
+            wrap_design.build_pdf(design, dims, wrap, meta)
             wres = wrap_design.summary(g, design)
             checks += _missing_checks(design_missing=wrap_design.missing(design))
             # what the designer warned of when it was saved: a bad ISBN prints
@@ -7826,6 +7826,15 @@ def build_print_package(proj, scope='print'):
                     'their recommended profile) in a tool like Acrobat or Affinity '
                     'Publisher before uploading, or the printer’s own conversion may '
                     'shift its colours')})
+            # the interior's press check never sees the wrap (bug hunt 42.5)
+            see_through = engine.live_transparency(wrap)
+            if see_through:
+                checks.append({'label': 'Cover transparency', 'ok': False, 'detail': (
+                    f'The cover wrap has live transparency ({see_through} see-through '
+                    f'layer(s) or picture(s) - an opacity under 100%, or a picture with '
+                    f'a transparent background), and {WRAP_RETAILERS[retailer]["label"]} '
+                    'asks for a flattened PDF/X-1a cover. Flatten it in Acrobat or '
+                    'Affinity Publisher when you convert it to CMYK')})
         for w in dims['warnings']:
             checks.append({'label': 'Cover wrap', 'ok': False, 'detail': w})
 

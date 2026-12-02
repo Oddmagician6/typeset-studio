@@ -52,10 +52,34 @@ ART_DIRS = []
 ANCHORS = ('front', 'back', 'spine', 'sheet')
 
 
+_FONT_LOADS = {}
+
+
 def font_file(fname):
     """The path of a font-library file, or None. Only a bare name is accepted: a
     .ttf, or an .otf with TrueType outlines - the kind the cover templates set
-    their type in (one with PostScript outlines, ReportLab can't embed)."""
+    their type in (one with PostScript outlines, ReportLab can't embed). A file
+    that is there but won't load (damaged, truncated) is None too: drawn, it
+    aborted the whole wrap and Send to print with it (bug hunt 42.2)."""
+    path = _font_path(fname)
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        key = (os.path.normcase(os.path.abspath(path)), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+    if key not in _FONT_LOADS:
+        try:
+            engine.font_for(path)
+            _FONT_LOADS[key] = True
+        except Exception:
+            _FONT_LOADS[key] = False
+    return path if _FONT_LOADS[key] else None
+
+
+def _font_path(fname):
+    """`font_file` without loading the font: the file is there, of a kind."""
     base = os.path.basename(fname or '')
     low = base.lower()
     if not low.endswith(('.ttf', '.otf')):
@@ -296,15 +320,16 @@ def image_fit(iw, ih, bw, bh, el):
     return dw, dh, (bw - dw) * focus_of(el, 'fx'), (bh - dh) * focus_of(el, 'fy')
 
 
-def build_pdf(design, dims, out_path):
+def build_pdf(design, dims, out_path, meta=None):
     """Render a design to a print-size wrap PDF. Returns {element id: lines}.
 
     An element that names a font or image that isn't there is skipped rather
     than failing the whole wrap; the editor flags it before it gets here.
+    `meta`, the book's, names the file's title, author and language.
     """
     g = engine.wrap_geometry(dims)
-    W, H = g['wrap_w'] * inch, g['wrap_h'] * inch
-    c = rl_canvas.Canvas(out_path, pagesize=(W, H))
+    H = g['wrap_h'] * inch
+    c = engine.wrap_canvas(out_path, g, meta)
     lines = draw_elements(c, design, g, H)
     c.showPage()
     c.save()
@@ -374,7 +399,7 @@ def draw_elements(c, design, g, H, live=None):
             draw_vector(c, el, X, Ytop, w * inch, h * inch)
         elif kind == 'field' and w > 0 and h > 0:
             draw_field(c, el, X, Ytop, w * inch, h * inch,
-                       (live(x, y, w, h) or False) if live else False, alpha)
+                       (live(x, y, w, h) or False) if live else False, alpha, sheet_h=H)
         elif kind == 'text' and font_file(el.get('font')):
             layout = text_layout(el)
             lines[el.get('id', '')] = [ln for ln, _, _, _ in layout]
@@ -467,10 +492,11 @@ def _hex(col, dflt):
         return HexColor(dflt)
 
 
-def draw_field(c, el, X, Ytop, bw, bh, live, alpha=1.0):
+def draw_field(c, el, X, Ytop, bw, bh, live, alpha=1.0, sheet_h=None):
     """A fillable box at (X, Ytop) in points, `bw` by `bh`: its printed look,
-    then, when `live`, the form field over it (cut to the span `live` gives,
-    when it is a (left, right) pair in inches)."""
+    then, when `live`, the form field over it (cut to the page `live` gives,
+    when it is a (left, top, right, bottom) box in sheet inches, y down from
+    the top of a sheet `sheet_h` points high)."""
     kind = field_kind(el)
     if kind == 'check':
         bw = bh = min(bw, bh)
@@ -487,11 +513,14 @@ def draw_field(c, el, X, Ytop, bw, bh, live, alpha=1.0):
         else:
             c.rect(X + sw / 2.0, Ytop - bh + sw / 2.0, bw - sw, bh - sw, stroke=1, fill=0)
     if live:
-        x0, x1 = X, X + bw
-        if isinstance(live, tuple):            # a spread's page: (left, right) in inches
-            x0, x1 = max(x0, live[0] * inch), min(x1, live[1] * inch)
-        if x1 - x0 > 0.5:
-            add_live_field(c, el, x0, Ytop - bh, x1 - x0, bh)
+        x0, x1, y0, y1 = X, X + bw, Ytop - bh, Ytop
+        if isinstance(live, tuple):            # the page's trim: (l, t, r, b), inches, y down
+            x0, x1 = max(x0, live[0] * inch), min(x1, live[2] * inch)
+            if sheet_h is not None:
+                y0 = max(y0, sheet_h - live[3] * inch)
+                y1 = min(y1, sheet_h - live[1] * inch)
+        if x1 - x0 > 0.5 and y1 - y0 > 0.5:
+            add_live_field(c, el, x0, y0, x1 - x0, y1 - y0)
 
 
 def add_live_field(c, el, x, y, w, h):
@@ -721,7 +750,8 @@ def barcode_font(el):
     regular face in the library."""
     if font_file(el.get('font')):
         return el['font']
-    lib = sorted(f for f in os.listdir(FONT_DIR) if f.lower().endswith('.ttf')) if FONT_DIR else []
+    lib = sorted(f for f in os.listdir(FONT_DIR)
+                 if f.lower().endswith('.ttf') and font_file(f)) if FONT_DIR else []
     return next((f for f in lib if 'Regular' in f), lib[0] if lib else None)
 
 
@@ -962,19 +992,23 @@ def missing(design):
     """[(what, [names])] for what a design names that isn't there any more: a
     text box whose font has left the library isn't printed at all, nor is a
     picture whose file has gone - so the checks have to say so."""
-    fonts, pictures = set(), set()
+    fonts, damaged, pictures = set(), set(), set()
     for el in design.get('elements', []):
         if not isinstance(el, dict) or el.get('hidden'):
             continue
         if el.get('type') == 'text' and not font_file(el.get('font')) \
                 and (el.get('text') or '').strip():
-            fonts.add(os.path.basename(str(el.get('font') or '')) or '(no font)')
+            name = os.path.basename(str(el.get('font') or '')) or '(no font)'
+            (damaged if _font_path(el.get('font')) else fonts).add(name)
         elif el.get('type') == 'image' and el.get('src') and not drawable_art(el.get('src')):
             pictures.add(os.path.basename(str(el['src'])))
     out = []
     if fonts:
         out.append(('Text left off the cover - its font is not in the font library',
                     sorted(fonts)))
+    if damaged:
+        out.append(('Text left off the cover - its font file is damaged and can’t be '
+                    'loaded (add it to the font library again)', sorted(damaged)))
     if pictures:
         out.append(('Pictures left off the cover - the file is gone or can’t be read',
                     sorted(pictures)))
@@ -1204,14 +1238,19 @@ def on_half(g, half):
     """`draw_elements`' `live` for one page of a sheet: a fillable box belongs
     to the page its middle is on (a spread's `half` 'left' or 'right'; any box
     on a single page)."""
+    # the answer is the page's trim on the sheet (inches, y down), which the
+    # field is cut to: a box over the fold gets a field cut at the fold, and
+    # one past the trim stops at the paper's edge, not outside the page, as
+    # it did (bug hunt 42.6)
+    b = g['bleed']
+    top, bottom = b, g['wrap_h'] - b
     if not half:
-        return lambda x, y, w, h: True
-    # on a spread the answer is the page's span across the sheet (inches), so
-    # a box over the fold gets a field cut at the fold, not one off the page
+        return lambda x, y, w, h: (b, top, g['wrap_w'] - b, bottom)
     fold = g['spine_x']
     if half == 'left':
-        return lambda x, y, w, h: (float('-inf'), fold) if x + w / 2.0 < fold else False
-    return lambda x, y, w, h: (fold, float('inf')) if x + w / 2.0 >= fold else False
+        return lambda x, y, w, h: (b, top, fold, bottom) if x + w / 2.0 < fold else False
+    return lambda x, y, w, h: ((fold, top, g['wrap_w'] - b, bottom)
+                               if x + w / 2.0 >= fold else False)
 
 
 def build_sheet_pdf(design, trim_w, trim_h, out_path, title=''):

@@ -2336,7 +2336,7 @@ def build_cover_wrap(tpl, cf, meta, dims, out_path, guides=False, canv=None):
     pw, ph = g['panel_w'] * inch, g['panel_h'] * inch
     W, H = g['wrap_w'] * inch, g['wrap_h'] * inch
     draw_spine = g['spine_text']
-    c = canv if canv is not None else _canvas.Canvas(out_path, pagesize=(W, H))
+    c = canv if canv is not None else wrap_canvas(out_path, g, meta)
     pal = tpl.get('palette', {})
     _paint_gradient(c, pal, 0, 0, W, H)
     back_x = edge + flap
@@ -2447,6 +2447,24 @@ def wrap_geometry(dims):
     }
 
 
+def wrap_canvas(out_path, g, meta=None, title=''):
+    """A canvas for a wrap sheet of geometry `g`. It says where the finished
+    cover is - the TrimBox, the sheet less its bleed (and a case's turn-in);
+    the BleedBox is the sheet (bug hunt 42.3) - and whose book it is: the
+    title, author and language from `meta`, not ReportLab's 'untitled' and
+    'anonymous' (42.10)."""
+    from reportlab.pdfgen import canvas as _canvas
+    from epub import book_lang
+    W, H, e = g['wrap_w'] * inch, g['wrap_h'] * inch, g['edge'] * inch
+    meta = meta or {}
+    c = _canvas.Canvas(out_path, pagesize=(W, H),
+                       lang=book_lang(meta) if meta else None,
+                       trimBox=(e, e, W - e, H - e), bleedBox=(0, 0, W, H))
+    c.setTitle(str(meta.get('title') or title or ''))
+    c.setAuthor(str(meta.get('author') or ''))
+    return c
+
+
 def front_art_size(g):
     """The rectangle, in inches, that uploaded front-cover art has to fill.
 
@@ -2483,8 +2501,7 @@ def build_wrap_guide(dims, out_path, caption=''):
     S, SS = WRAP_SAFE * I, WRAP_SPINE_SAFE * I
     y0 = edge
 
-    c = _canvas.Canvas(out_path, pagesize=(W, H))
-    c.setTitle('Cover wrap template')
+    c = wrap_canvas(out_path, g, title='Cover wrap template')
     # zones, outermost first: turn-in, bleed, then the trimmed cover
     if wrap:
         c.setFillColorRGB(0.86, 0.92, 0.98)
@@ -3639,7 +3656,9 @@ class BookDoc(BaseDocTemplate):
         level = stack[-1][1] + 1 if stack else 0
         stack.append((asked, level))
         self._ol_n += 1
-        key = f'ts-ol-{self._ol_n}'
+        # `_`: a name no `{#…}` or heading slug can spell, so an author's
+        # `{#ts-ol-1}` can't rebind a bookmark (bug hunt 42.4)
+        key = f'_ts-ol-{self._ol_n}'
         canv.bookmarkPage(key)
         canv.addOutlineEntry(title, key, level=level, closed=False)
         self._ol_last = level
@@ -6507,7 +6526,8 @@ def _endnotes_page(chapters, fonts, st, preset):
 # in the book, so adding it moves nothing it points at.
 
 def _index_anchor(key):
-    return f'ts-ix-{key}'
+    # `_`, as for bookmarks: no `{#…}` can take an index link (bug hunt 42.4)
+    return f'_ts-ix-{key}'
 
 
 def _index_tag(key):
@@ -7111,11 +7131,13 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
                     pass
             sink_pts = max(0.0, _num(pd.get('sink', 0.38), 0.38)) * text_h
             sink_pts = max(0.0, min(sink_pts, text_h - need - 2.0))
-            story.append(Spacer(1, sink_pts))
-            story.extend(heads)
+            # the bookmark before the title: after it, a title long enough to
+            # run over two pages was bookmarked on its last (bug hunt 42.7)
             story.append(OutlineMarker(_esc_markup(
                 ch_part.get('title') or _num_label(pd.get('number_format', 'Part {n}'),
                                                    ch_part_num))))
+            story.append(Spacer(1, sink_pts))
+            story.extend(heads)
             current_part_num = ch_part_num
             need_break = True
 
@@ -7139,15 +7161,22 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
         # picture book, #75b): no opener space, so the page can start right
         # here rather than after a blank one (the frame is still at its top)
         _blocks = ch.get('blocks') or []
+        _first = (_blocks[0][2] if _blocks and _blocks[0][0] == 'doc_block'
+                  and len(_blocks[0]) >= 3 else {})
+        # ... or on a full-bleed plate (bug hunt 42.1): the opener's sink took
+        # the plate over to the next page, leaving an empty page as folio 1,
+        # with the chapter's bookmark and links on it
+        _plate = (_first.get('_type') == 'figure' and figure_full(_first) == 'bleed'
+                  and bool(preset.get('_bleed') or preset.get('_screen')))
         bare = (not ch['title'] and not ch.get('byline') and not ch.get('tagline')
                 and not art
                 and not (c.get('show_number', True) and _numbers[idx - 1] is not None)
-                and bool(_blocks) and _blocks[0][0] == 'doc_block'
-                and len(_blocks[0]) >= 3 and _blocks[0][2].get('_type') == 'page')
+                and (_first.get('_type') == 'page' or _plate))
         if bare:
             # the designed page's side break goes first, so the chapter's
             # marker and link target land on it, not on a blank page before it
-            story.insert(_toc_at, _render_page_block(_blocks[0][2], preset)[0])
+            story.insert(_toc_at, SideBreak('any') if _plate
+                         else _render_page_block(_first, preset)[0])
             if _anchors[idx - 1]:
                 story.append(AnchorMark(_anchors[idx - 1]))
         else:
@@ -7607,6 +7636,38 @@ def rgb_usage(path):
     return ops, imgs
 
 
+_ALPHA_RE = re.compile(r'/(?:ca|CA)\s+([0-9.]+)')
+
+
+def live_transparency(path):
+    """How many things in a PDF are see-through: graphics states with an
+    opacity under 1 and pictures with a soft mask. ReportLab writes a state
+    for every opacity set, 1 included, so a state alone says nothing."""
+    try:
+        import fitz
+    except ImportError:
+        return 0
+    n = 0
+    with fitz.open(path) as doc:
+        for xref in range(1, doc.xref_length()):
+            try:
+                obj = doc.xref_object(xref, compressed=True) or ''
+            except Exception:
+                continue
+            if '/Image' in obj and re.search(r'/SMask\s+\d', obj):
+                n += 1
+            elif any(float(v) < 0.999 for v in _ALPHA_RE.findall(obj)
+                     if v.count('.') <= 1 and v != '.'):
+                n += 1
+    return n
+
+
+def _box_in(inner, outer, tol=0.5):
+    """Whether PDF box `inner` lies inside `outer` (fitz rects, points)."""
+    return (inner.x0 >= outer.x0 - tol and inner.y0 >= outer.y0 - tol
+            and inner.x1 <= outer.x1 + tol and inner.y1 <= outer.y1 + tol)
+
+
 def press_check(path, colour=False):
     """Read a built PDF back and report how close it is to press standard.
 
@@ -7633,10 +7694,21 @@ def press_check(path, colour=False):
     rgb_ops = links = rgb_imgs = cmyk_imgs = 0
     transparency = False
     op_re = _RGB_BLACK_RE if colour else _RGB_OP_RE
+    # each page's own boxes (one page with a TrimBox passed the whole file),
+    # and every annotation, a form field as much as a link (bug hunt 42.9)
+    no_trim, bad_box = [], []
     with fitz.open(path) as doc:
         for page in doc:
             rgb_ops += len(op_re.findall(page.read_contents().decode('latin-1')))
-            links += len(page.get_links())
+            links += len(page.annot_xrefs())
+            if doc.xref_get_key(page.xref, 'TrimBox')[0] == 'null':
+                no_trim.append(page.number + 1)
+                continue
+            media, trim = page.mediabox, page.trimbox
+            bleed = (page.bleedbox if doc.xref_get_key(page.xref, 'BleedBox')[0] != 'null'
+                     else media)
+            if trim.is_empty or not _box_in(trim, bleed) or not _box_in(bleed, media):
+                bad_box.append(page.number + 1)
         for xref in range(1, doc.xref_length()):
             try:
                 obj = doc.xref_object(xref, compressed=True) or ''
@@ -7648,9 +7720,7 @@ def press_check(path, colour=False):
                 cmyk_imgs += 1
             if '/SMask' in obj or '/ExtGState' in obj:
                 transparency = True
-    # the boxes live on the page objects; the file itself is the simplest read
-    with open(path, 'rb') as fh:
-        trimbox = b'/TrimBox' in fh.read()
+    trimbox = not no_trim and not bad_box
 
     if colour:
         head = [
@@ -7687,11 +7757,15 @@ def press_check(path, colour=False):
         {'label': 'Annotations', 'ok': links == 0,
          'detail': ('No annotations — nothing that only works on a screen'
                     if links == 0 else
-                    f'{links} link annotation(s) — harmless in print, but PDF/X-1a '
-                    'forbids them inside the trim box')},
+                    f'{links} annotation(s) (links or form fields) — harmless in print, '
+                    'but PDF/X-1a forbids them inside the trim box')},
         {'label': 'Trim box', 'ok': trimbox,
-         'detail': ('Declared, so a prepress check knows where the page ends'
-                    if trimbox else 'Not declared — printers fall back to the page box')},
+         'detail': ('Declared on every page, so a prepress check knows where the page ends'
+                    if trimbox else
+                    f'Not declared on {len(no_trim)} page(s) (first: page {no_trim[0]}) — '
+                    'printers fall back to the page box there' if no_trim else
+                    f'Out of place on {len(bad_box)} page(s) (first: page {bad_box[0]}) — '
+                    'the trim must lie inside the bleed box, and that inside the page')},
         # `note`: true of every press build we make, and nothing the writer can
         # act on - it states what this file is, so it is not counted as an issue
         {'label': 'Output intent', 'ok': False, 'note': True,
