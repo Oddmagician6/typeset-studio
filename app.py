@@ -5573,6 +5573,18 @@ class _PreviewError(Exception):
     """A message meant for the user, not a stack trace."""
 
 
+def _form_lang(form):
+    """The compose form's language tag. A typo is a _PreviewError naming it:
+    taken quietly as `en`, a French book went out with English metadata and
+    nothing said so (bug hunt 43.12)."""
+    lang = epub.book_lang(form)
+    typed = (form.get('language') or '').strip()
+    if typed and lang != typed.replace('_', '-'):
+        raise _PreviewError(f'“{typed}” isn\'t a language tag (like en, fr or pt-BR): '
+                            f'correct it, or leave it empty for English.')
+    return lang
+
+
 # The most an uploaded manuscript may be. A million-word novel is about 6 MB
 # of text; a Word file carries its pictures too. Read whole, anything larger
 # could take the app's memory with it (Flask's form cap leaves files alone).
@@ -5712,6 +5724,7 @@ def generate():
                     pass
         return render_template('generate.html', presets=presets, form=form)
     try:
+        _form_lang(form)
         if up and up.filename:
             ms_path, raw = _manuscript_upload(up, UPLOAD_DIR)
             ms_type = 'file'
@@ -5949,7 +5962,7 @@ def _book_from_compose_form(tmp_files, toc_stubs=False):
         'author': form.get('author', '').strip(),
         'year': form.get('year', '').strip() or str(datetime.now().year),
         'publisher': form.get('publisher', '').strip(),
-        'language': epub.book_lang(form),
+        'language': _form_lang(form),
         'front_matter': form.get('front_matter', 'full'),
         'right_hand_starts': 'right_hand_starts' in form,
         'cover_image': cover_path,

@@ -39,8 +39,57 @@ import copy
 import os
 import re
 import html
+import unicodedata
 
 import statblock
+
+
+def _mark_class():
+    """Every combining mark (Mn, Mc, Me) as the body of a regex character
+    class. Python's `\\w` takes letters and digits but not the marks that go
+    with them, so a label written `cafe` + U+0301, or a Hindi word with a
+    vowel sign, stopped matching halfway through."""
+    cat, out, start = unicodedata.category, [], None
+    for c in range(0x300, 0x20000):
+        if cat(chr(c))[0] == 'M':
+            if start is None:
+                start = c
+        elif start is not None:
+            out.append((start, c - 1))
+            start = None
+    out.append((0xE0100, 0xE01EF))          # variation selectors supplement
+    return ''.join(chr(a) if a == b else f'{chr(a)}-{chr(b)}' for a, b in out)
+
+
+# What a note label, an anchor's name or a `#target` is spelt with: letters and
+# digits of any script with their marks, `_` and `-`. A name opens with a
+# letter or digit of any script (`{#étape}` was refused for its first letter
+# while `{#etapé}` passed). NAME_CH is a class *body*, for use inside [...].
+MARKS = _mark_class()
+NAME_CH = r'\w\-' + MARKS
+NAME = '[' + NAME_CH + ']'
+NAME_START = r'[^\W_]'
+
+
+def upper_for(text, lang):
+    """`text` in capitals as the book's language writes them. `str.upper`
+    knows no language: Turkish and Azeri `i` is capital `İ` (`izmir` printed
+    `IZMIR`, another word), and Greek capitals are set without the tonos
+    (bug hunt 43.3)."""
+    p = (lang or '').split('-')[0].lower()
+    if p in ('tr', 'az'):
+        text = text.replace('i', 'İ')
+    out = text.upper()
+    if p == 'el' and '́' in unicodedata.normalize('NFD', out):
+        out = unicodedata.normalize(
+            'NFC', unicodedata.normalize('NFD', out).replace('́', ''))
+    return out
+
+
+def nfc_name(name):
+    """A name as it is compared: NFC, so `é` typed precomposed and `e` +
+    U+0301 are one label, one anchor, one slug."""
+    return unicodedata.normalize('NFC', name)
 
 
 # Fenced blocks whose content is line-oriented: every source line is its own item
@@ -165,16 +214,16 @@ def link_sub(repl, text):
 # are unambiguously links — a web address, an email, or an in-book `#anchor`. That
 # keeps ordinary prose like "[sic](ibid)" from silently becoming a link, which a
 # permissive rule would do to manuscripts that predate this feature.
-LINK_TARGET = r'(?:https?://[^\s)]+|mailto:[^\s)]+|#[A-Za-z0-9][\w\-]*)'
+LINK_TARGET = r'(?:https?://[^\s)]+|mailto:[^\s)]+|#' + NAME_START + NAME + '*)'
 LINK_RE = re.compile(r'\[([^\[\]]+)\]\((' + LINK_TARGET + r')\)')
 
 # Endnotes. A reference `[^label]` sits in the sentence; its text is a paragraph
 # `[^label]: …` anywhere in the same chapter. The label is the author's handle for
 # the note — the *number* is assigned per chapter at parse time, so the PDF and the
 # EPUB can never disagree about it.
-NOTE_REF_RE = re.compile(r'\[\^([\w\-]+)\]')
-NOTE_DEF_RE = re.compile(r'^\s*\[\^([\w\-]+)\]:\s*(.*)$')
-_NOTE_TAG_RE = re.compile(r'<note n="(\d+)" id="([\w\-]+)"/>')
+NOTE_REF_RE = re.compile(r'\[\^(' + NAME + r'+)\]')
+NOTE_DEF_RE = re.compile(r'^\s*\[\^(' + NAME + r'+)\]:\s*(.*)$')
+_NOTE_TAG_RE = re.compile(r'<note n="(\d+)" id="(' + NAME + '+)"/>')
 
 # Index markers (#74 Phase 5). `{index: Owlbear}` sits in the sentence and
 # prints nothing; `{index: Monsters > Owlbear}` files the entry under a main
@@ -210,13 +259,13 @@ def strip_index(text):
 # nothing; `{page: a3}` prints the page that spot is on. Parsed text carries
 # them as the neutral `<anchor name="…"/>` and `<pageref to="…"/>`, which each
 # builder turns into its own markup. A name is spelt as a link's `#target` is.
-ANCHOR_RE = re.compile(r'\{#([A-Za-z0-9][\w\-]*)\}')
-PAGE_RE = re.compile(r'\{page:[ \t]*#?([A-Za-z0-9][\w\-]*)[ \t]*\}')
-ANCHOR_TAG_RE = re.compile(r'<anchor name="([\w\-]+)"/>')
-PAGEREF_TAG_RE = re.compile(r'<pageref to="([\w\-]+)"/>')
+ANCHOR_RE = re.compile(r'\{#(' + NAME_START + NAME + r'*)\}')
+PAGE_RE = re.compile(r'\{page:[ \t]*#?(' + NAME_START + NAME + r'*)[ \t]*\}')
+ANCHOR_TAG_RE = re.compile(r'<anchor name="(' + NAME + '+)"/>')
+PAGEREF_TAG_RE = re.compile(r'<pageref to="(' + NAME + '+)"/>')
 # markers a designed page's alt text can't carry: nothing of it is printed
-_PAGE_ALT_DROP_RE = re.compile(r'<anchor name="[\w\-]+"/>|<index item="[^"]*"/>'
-                               r'|<note id="[\w\-]+"/>')
+_PAGE_ALT_DROP_RE = re.compile(r'<anchor name="' + NAME + r'+"/>|<index item="[^"]*"/>'
+                               r'|<note id="' + NAME + '+"/>')
 _TAGS_RE = re.compile(r'<[^>]+>')
 _NOTEREF_SUP_RE = re.compile(r'<sup class="noteref"[^>]*>.*?</sup>', re.S)
 
@@ -473,7 +522,8 @@ def _inline(text, smartquotes=True):
     targets = []
 
     def _stash(m):
-        targets.append(m.group(2))
+        t = m.group(2)
+        targets.append(nfc_name(t) if t[:1] == "#" else t)
         return f'\x00{len(targets) - 1}\x00{m.group(1)}\x01'
 
     text = LINK_RE.sub(_stash, text)
@@ -486,7 +536,7 @@ def _inline(text, smartquotes=True):
     labels = []
 
     def _stash_note(m):
-        labels.append(m.group(1))
+        labels.append(nfc_name(m.group(1)))
         return f'\x02{len(labels) - 1}\x03'
 
     text = NOTE_REF_RE.sub(_stash_note, text)
@@ -504,11 +554,11 @@ def _inline(text, smartquotes=True):
     names = []
 
     def _stash_anchor(m):
-        names.append(m.group(1))
+        names.append(nfc_name(m.group(1)))
         return f'\x06{len(names) - 1}\x07'
 
     def _stash_page(m):
-        names.append(m.group(1))
+        names.append(nfc_name(m.group(1)))
         return f'\x10{len(names) - 1}\x11'
 
     text = ANCHOR_RE.sub(_stash_anchor, text)
@@ -749,7 +799,7 @@ def _number_notes(chapter):
                 notes.append({'n': seen[label], 'label': label,
                               'text': defs.get(label, '')})
             return f'<note n="{seen[label]}" id="{label}"/>'
-        return re.sub(r'<note id="([\w\-]+)"/>', sub, text)
+        return re.sub(r'<note id="(' + NAME + '+)"/>', sub, text)
 
     for setter, text in _walk_block_texts(chapter.get('blocks', [])):
         if '<note id=' in text:
@@ -1038,7 +1088,7 @@ def parse_markdown(raw, smartquotes=True):
                 flush_para()
                 if cur is None:
                     new_chapter(None)
-                note_label, note_buf = m_ndef.group(1), [m_ndef.group(2)]
+                note_label, note_buf = nfc_name(m_ndef.group(1)), [m_ndef.group(2)]
                 continue
             if note_label is not None:
                 # a wrapped continuation line - but a heading, fence or part
@@ -1194,7 +1244,7 @@ _SLUG_RE = re.compile(r'[^a-z0-9]+')
 
 def slugify(name):
     """'The Salt Road' -> 'the-salt-road'. Also the id used by `#anchor` links."""
-    return _SLUG_RE.sub('-', (name or '').lower()).strip('-')
+    return _SLUG_RE.sub('-', nfc_name(name or '').lower()).strip('-')
 
 
 def chapter_numbers(chapters):

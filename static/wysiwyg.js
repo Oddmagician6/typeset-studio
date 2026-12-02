@@ -360,7 +360,7 @@
   // Only what the engine reads as a link is kept as one — mirrors
   // manuscript.LINK_TARGET. Anything else (a pasted "/relative" or "javascript:")
   // would be written as [text](target) and printed as those literal brackets.
-  var LINK_TARGET_RE = /^(?:https?:\/\/[^\s)]+|mailto:[^\s)]+|#[A-Za-z0-9][\p{L}\p{N}_\-]*)$/u;
+  var LINK_TARGET_RE = /^(?:https?:\/\/[^\s)]+|mailto:[^\s)]+|#[\p{L}\p{N}][\p{L}\p{M}\p{N}_\-]*)$/u;
 
   // Anything a writing-aid extension (Grammarly, LanguageTool, ProWritingAid)
   // draws into the editor. They render their underlines and cards by injecting
@@ -448,7 +448,7 @@
   // a note is added in rich mode. Only the text just typed is looked at, so a
   // literal "[^label]" already on the page (a `\[^label]` in the Markdown) stays
   // literal. Returns true if it made one.
-  var TYPED_NOTE_RE = /\[\^([\p{L}\p{N}_\-]+)\]$/u;
+  var TYPED_NOTE_RE = /\[\^([\p{L}\p{M}\p{N}_\-]+)\]$/u;
   function noteInputRule(root) {
     var sel = root.ownerDocument.getSelection();
     if (!sel || !sel.rangeCount || !sel.isCollapsed) return false;
@@ -470,8 +470,8 @@
   // same way; and `{#name}` a link target, `{page: name}` a page reference.
   // Returns true if it made one.
   var TYPED_INDEX_RE = /\{index:[ \t]*([^{}\[\]]*[^{}\[\]\s])[ \t]*\}$/;
-  var TYPED_ANCHOR_RE = /\{#([A-Za-z0-9][\p{L}\p{N}_\-]*)\}$/u;
-  var TYPED_PAGE_RE = /\{page:[ \t]*#?([A-Za-z0-9][\p{L}\p{N}_\-]*)[ \t]*\}$/u;
+  var TYPED_ANCHOR_RE = /\{#([\p{L}\p{N}][\p{L}\p{M}\p{N}_\-]*)\}$/u;
+  var TYPED_PAGE_RE = /\{page:[ \t]*#?([\p{L}\p{N}][\p{L}\p{M}\p{N}_\-]*)[ \t]*\}$/u;
   function indexInputRule(root) {
     var sel = root.ownerDocument.getSelection();
     if (!sel || !sel.rangeCount || !sel.isCollapsed) return false;

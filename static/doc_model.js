@@ -33,18 +33,18 @@
   var LINE_BLOCKS = ['list', 'center', 'centre', 'right', 'left', 'table', 'statblock'];
   // A link target is restricted to unambiguous forms, so ordinary prose like
   // "[sic](ibid)" never becomes a link. Mirrors manuscript.LINK_RE.
-  var LINK_RE = /\[([^\[\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+|#[A-Za-z0-9][\p{L}\p{N}_\-]*)\)/gu;
+  var LINK_RE = /\[([^\[\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+|#[\p{L}\p{N}][\p{L}\p{M}\p{N}_\-]*)\)/gu;
   // `[^label]: …` — an endnote's text. Kept as a plain paragraph here, but it
   // must start a new one. Mirrors manuscript.NOTE_DEF_RE.
-  var NOTE_DEF_RE = /^\s*\[\^([\p{L}\p{N}_\-]+)\]:\s*(.*)$/u;
+  var NOTE_DEF_RE = /^\s*\[\^([\p{L}\p{M}\p{N}_\-]+)\]:\s*(.*)$/u;
   // `[^label]` — an endnote reference. Mirrors manuscript.NOTE_REF_RE.
-  var NOTE_REF_RE = /\[\^([\p{L}\p{N}_\-]+)\]/gu;
+  var NOTE_REF_RE = /\[\^([\p{L}\p{M}\p{N}_\-]+)\]/gu;
   // `{index: term}` — an index marker. Mirrors manuscript.INDEX_RE.
   var INDEX_RE = /\{index:[ \t]*([^{}\[\]\x00-\x08]*[^{}\[\]\s\x00-\x08])[ \t]*\}/g;
   // `{#name}` and `{page: name}` — a link target and a page reference (#74
   // Phase 5b). Mirror manuscript.ANCHOR_RE / PAGE_RE.
-  var ANCHOR_RE = /\{#([A-Za-z0-9][\p{L}\p{N}_\-]*)\}/gu;
-  var PAGE_RE = /\{page:[ \t]*#?([A-Za-z0-9][\p{L}\p{N}_\-]*)[ \t]*\}/gu;
+  var ANCHOR_RE = /\{#([\p{L}\p{N}][\p{L}\p{M}\p{N}_\-]*)\}/gu;
+  var PAGE_RE = /\{page:[ \t]*#?([\p{L}\p{N}][\p{L}\p{M}\p{N}_\-]*)[ \t]*\}/gu;
   var SCENE_BREAK_RE = /^\s*(\*\s*\*\s*\*|\*{3,}|-{3,}|#{3,})\s*$/;
   var CHAPTER_RE     = /^#\s+(.*)$/;
   // `#* Prologue` — a chapter that takes no number. Mirrors manuscript.UNNUMBERED_RE.

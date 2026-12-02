@@ -504,6 +504,17 @@ f.onload = function () {
     paste('<table><tr><td><p>North</p></td><td><p>12</p><p>est.</p></td></tr></table>', 'North\t12 est.');
     return getMd();
   });
+  run('bh43-accented-names', function () {
+    // a decomposed accent in a note label, and an accented first letter on an
+    // anchor, a link target and a page reference, are read as the engine reads them
+    var md = 'a[^café] b{#étape} [c](#étape) {page: étape}\n';
+    var runs = w.DocModel.fromMarkdown(md)[0].runs;
+    return runs.filter(function (r) { return r.note || r.anchor || r.pageref || r.link; })
+               .map(function (r) {
+                 return (r.note ? 'note' : r.anchor ? 'anchor' : r.pageref ? 'page' : 'link:' + r.link)
+                        + '=' + r.text.normalize('NFC');
+               }).join(' ');
+  });
   run('bh33-span-sentinel', function () {
     // the emphasis parser's own sentinel, typed as text, stays text
     loadMd('# One\n\na 0 b *c 0* **d**\n');

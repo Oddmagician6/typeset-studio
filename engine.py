@@ -14,6 +14,7 @@ Imposition produced:
   * embedded TrueType fonts (KDP / IngramSpark friendly)
 """
 
+import contextvars
 import hashlib
 import logging
 import os
@@ -33,6 +34,8 @@ import bookindex as _bookindex
 import ornaments as _orn
 from manuscript import page_map_key as _ms_page_map_key
 from manuscript import table_header_rows as _ms_table_header_rows
+from manuscript import NAME as _MS_NAME
+from manuscript import upper_for as _ms_upper_for
 from manuscript import (_inline as _ms_inline_raw, book_anchors as _ms_book_anchors,
                         chapter_numbers as _ms_numbers,
                         map_block_texts as _ms_map_texts,
@@ -224,6 +227,22 @@ def _break_overlong(lines, font, size, max_w, tracking=0.0):
 # joiner and a stray byte-order mark have no width and no business printing,
 # and ReportLab drew them as they came (a soft hyphen as a visible `-`)
 INVISIBLE_CHARS = '\u00ad\u200b\u2060\ufeff'
+
+# The book's language for capitals (bug hunt 43.3): set by each entry point
+# that draws a book's words - the interior build, a wrap and every cover panel
+# painter, since a cover preview reaches a painter without either build.
+_CAPS_LANG = contextvars.ContextVar('ts_caps_lang', default='')
+
+
+def _use_lang(meta):
+    from epub import book_lang
+    _CAPS_LANG.set(book_lang(meta) if meta else '')
+
+
+def _up(text):
+    """`text` in capitals as the book's language writes them."""
+    return _ms_upper_for(text, _CAPS_LANG.get())
+
 _INVISIBLE_RE = re.compile('[' + INVISIBLE_CHARS + ']')
 # where a cover line may break: white space, but not the no-break spaces
 # (`10\u00a0kg` stays together, and keeps its own width)
@@ -493,7 +512,7 @@ def cover_glyphs_missing(meta, cf):
         cmap = getattr(face, 'charToGlyph', None)
         if not cmap:
             continue
-        for ch in set(text) | set(text.upper()):
+        for ch in set(text) | set(_up(text)):
             if ch.isspace() or ord(ch) < 32:
                 continue
             if ord(ch) not in cmap:
@@ -1051,7 +1070,7 @@ def _paint_cover_panel(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # collection line (top)
     cc = tpl.get('collection', {})
-    coll = (meta.get('cover_collection') or '').upper()
+    coll = _up(meta.get('cover_collection') or '')
     if coll:
         canv.setFillColor(_pal_color(tpl, cc.get('color', 'gold')))
         _tracked_centre(canv, cx, yat(lay.get('collection_top', cc.get('top', 0.70))), coll,
@@ -1068,7 +1087,7 @@ def _paint_cover_panel(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     # title — wrapped, letterspaced, shrink-to-fit
     tt = tpl.get('title', {})
     title_y = lay.get('title', tt.get('y', 0.585))
-    title = (meta.get('title') or '').upper()
+    title = _up(meta.get('title') or '')
     last_y = yat(title_y)
     tsize = _num(tt.get('size', 40), 40)
     if not tsize or tsize <= 0:          # a template saved with a size of 0
@@ -1093,7 +1112,7 @@ def _paint_cover_panel(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
         # a long title must leave the author and ornament above whatever is set
         # below them - the epigraph, the series line, the imprint - or the safe zone
         ac, orn = tpl.get('accent', {}), tpl.get('ornament', {})
-        accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+        accent = _up(meta.get('cover_accent') or meta.get('author') or '')
         floor = y0 + WRAP_SAFE * inch
         ep = tpl.get('epigraph', {})
         ep_y = lay.get('epigraph', ep.get('top', 0.375))
@@ -1127,7 +1146,7 @@ def _paint_cover_panel(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # accent line (author) — cleared below the title
     ac = tpl.get('accent', {})
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     if accent:
         asize = ac.get('size', 21)
         clearance = tsize * 0.42 + asize * 0.55 + ac.get('gap', 0.008) * h
@@ -1173,7 +1192,7 @@ def _paint_cover_panel(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
         _tracked_centre(canv, cx, yat(cc.get('bottom', 0.115)), coll,
                         cf['serif'], cc.get('size', 12.5) * 0.82, cc.get('tracking', 3.4))
     st = tpl.get('studio', {})
-    studio = (meta.get('cover_studio') or meta.get('publisher') or '').upper()
+    studio = _up(meta.get('cover_studio') or meta.get('publisher') or '')
     if studio:
         canv.setFillColor(_pal_color(tpl, st.get('color', 'muted')))
         _tracked_centre(canv, cx, yat(st.get('y', 0.088)), studio,
@@ -1242,7 +1261,7 @@ def _design_photographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # series / collection line, near the top
     cc = tpl.get('collection', {})
-    coll = (meta.get('cover_collection') or '').upper()
+    coll = _up(meta.get('cover_collection') or '')
     if coll:
         canv.setFillColor(_pal_color(tpl, ph.get('collection_color', 'ink')))
         _tracked_centre(canv, cx, y0 + h * _num(ph.get('collection_y', 0.90), 0.90), coll,
@@ -1250,7 +1269,7 @@ def _design_photographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # title — large, anchored in the lower third, shrink-to-fit, growing downward
     tt = tpl.get('title', {})
-    title = (meta.get('title') or '').upper()
+    title = _up(meta.get('title') or '')
     title_y = y0 + h * _num(ph.get('title_y', 0.30), 0.30)
     tsize = _type_cap(_num(ph.get('title_size', 52), 52))
     trk = _num(tt.get('tracking', 1.0), 1.0)
@@ -1267,7 +1286,7 @@ def _design_photographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
         # keep its lowest line clear of the studio footer and inside the safe
         # zone; a title too tall to fit between that and the series line at the
         # top shrinks first.
-        accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+        accent = _up(meta.get('cover_accent') or meta.get('author') or '')
         asize = _num(ph.get('author_size', 18), 18)
 
         def drop(lns, size):                     # first baseline to the cluster's foot
@@ -1301,7 +1320,7 @@ def _design_photographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # author line over a short centred rule
     ac = tpl.get('accent', {})
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     if accent:
         asize = _num(ph.get('author_size', 18), 18)
         last_y = last_y - (tsize * 0.42 + asize * 1.1)
@@ -1317,7 +1336,7 @@ def _design_photographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # studio footer
     st = tpl.get('studio', {})
-    studio = (meta.get('cover_studio') or meta.get('publisher') or '').upper()
+    studio = _up(meta.get('cover_studio') or meta.get('publisher') or '')
     if studio:
         canv.setFillColor(_pal_color(tpl, ph.get('studio_color', 'muted')))
         _tracked_centre(canv, cx, y0 + h * _num(st.get('y', 0.06), 0.06), studio,
@@ -1399,14 +1418,14 @@ def _design_typographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # series line, top
     cc = tpl.get('collection', {})
-    coll = (meta.get('cover_collection') or '').upper()
+    coll = _up(meta.get('cover_collection') or '')
     if coll:
         canv.setFillColor(ink)
         _tracked_left(canv, lx, y0 + h * _num(ty.get('series_y', 0.90), 0.90), coll,
                       cf['serif'], cc.get('size', 12), cc.get('tracking', 3.2))
 
     # giant title, left-aligned, grown to fill the width, anchored high
-    title = (meta.get('title') or '').upper()
+    title = _up(meta.get('title') or '')
     tt = tpl.get('title', {})
     trk = _num(ty.get('title_tracking', tt.get('tracking', 0.5)), 0.5)
     lines, tsize = _fit_title_lines(title, cf['display'], _num(ty.get('title_size', 96), 96),
@@ -1417,7 +1436,7 @@ def _design_typographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     kick = meta.get('cover_kicker') or ''
     ksz = kk.get('size', 13)
     nk = len(_wrap_tracked(kick, cf['italic'], ksz, inner_w, 0.2)) if kick else 0
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     floor = y0 + WRAP_SAFE * inch
     if accent:
         floor = _floor_above(y0 + h * _num(ty.get('author_y', 0.10), 0.10), cf['display'],
@@ -1464,7 +1483,7 @@ def _design_typographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
             ky -= kk.get('leading', 18)
 
     # author near the foot, left-aligned
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     if accent:
         ac = tpl.get('accent', {})
         canv.setFillColor(ink)
@@ -1474,7 +1493,7 @@ def _design_typographic(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # studio, very bottom
     st = tpl.get('studio', {})
-    studio = (meta.get('cover_studio') or meta.get('publisher') or '').upper()
+    studio = _up(meta.get('cover_studio') or meta.get('publisher') or '')
     if studio:
         canv.setFillColor(_pal_color(tpl, ty.get('studio_color', 'muted')))
         _tracked_left(canv, lx, y0 + h * _num(ty.get('studio_y', 0.055), 0.055), studio,
@@ -1510,7 +1529,7 @@ def _design_geometric(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     inner_w = w - 1.1 * inch
     # title reversed inside the band, vertically centred
-    title = (meta.get('title') or '').upper()
+    title = _up(meta.get('title') or '')
     tt = tpl.get('title', {})
     trk = _num(tt.get('tracking', 0.8), 0.8)
     lines, tsize = _fit_title_lines(title, cf['display'], _num(bl.get('title_size', 40), 40),
@@ -1539,14 +1558,14 @@ def _design_geometric(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # series above the band
     cc = tpl.get('collection', {})
-    coll = (meta.get('cover_collection') or '').upper()
+    coll = _up(meta.get('cover_collection') or '')
     if coll:
         canv.setFillColor(_pal_color(tpl, bl.get('series_color', 'ink')))
         _tracked_centre(canv, cx, by0 + band_h + h * _num(bl.get('series_gap', 0.08), 0.08),
                         coll, cf['serif'], cc.get('size', 12.5), cc.get('tracking', 3.4))
 
     # author below the band
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     if accent:
         ac = tpl.get('accent', {})
         canv.setFillColor(_pal_color(tpl, bl.get('author_color', 'ink')))
@@ -1556,7 +1575,7 @@ def _design_geometric(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # studio at the foot
     st = tpl.get('studio', {})
-    studio = (meta.get('cover_studio') or meta.get('publisher') or '').upper()
+    studio = _up(meta.get('cover_studio') or meta.get('publisher') or '')
     if studio:
         canv.setFillColor(_pal_color(tpl, bl.get('studio_color', 'muted')))
         _tracked_centre(canv, cx, y0 + h * _num(st.get('y', 0.06), 0.06), studio,
@@ -1585,7 +1604,7 @@ def _design_vintage(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
 
     # series line at the very top
     cc = tpl.get('collection', {})
-    coll = (meta.get('cover_collection') or '').upper()
+    coll = _up(meta.get('cover_collection') or '')
     if coll:
         canv.setFillColor(_pal_color(tpl, vg.get('series_color', 'gold')))
         _tracked_centre(canv, cx, y0 + h * _num(vg.get('series_y', 0.925), 0.925), coll,
@@ -1594,7 +1613,7 @@ def _design_vintage(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     drule(y0 + h * _num(vg.get('top_rule_y', 0.855), 0.855))
 
     # title, top third
-    title = (meta.get('title') or '').upper()
+    title = _up(meta.get('title') or '')
     tt = tpl.get('title', {})
     trk = _num(tt.get('tracking', 0.6), 0.6)
     lines, tsize = _fit_title_lines(title, cf['display'], _num(vg.get('title_size', 46), 46),
@@ -1647,7 +1666,7 @@ def _design_vintage(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     canv.setFillColor(_pal_color(tpl, vg.get('band', 'gold')))
     canv.rect(x0 + 0.5 * inch, by0, w - 1.0 * inch, band_h, stroke=0, fill=1)
     canv.restoreState()
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     if accent:
         ac = tpl.get('accent', {})
         asz = _num(vg.get('author_size', 17), 17)
@@ -1669,19 +1688,19 @@ def _design_minimal(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     ink = _pal_color(tpl, mn.get('ink', 'ink'))
 
     cc = tpl.get('collection', {})
-    coll = (meta.get('cover_collection') or '').upper()
+    coll = _up(meta.get('cover_collection') or '')
     if coll:
         canv.setFillColor(_pal_color(tpl, mn.get('series_color', 'muted')))
         _tracked_centre(canv, cx, y0 + h * _num(mn.get('series_y', 0.82), 0.82), coll,
                         cf['serif'], cc.get('size', 10.5), cc.get('tracking', 4.0))
 
-    title = (meta.get('title') or '').upper()
+    title = _up(meta.get('title') or '')
     trk = _num(mn.get('title_tracking', 2.0), 2.0)
     lines, tsize = _fit_title_lines(title, cf['serif'], _num(mn.get('title_size', 30), 30),
                                     inner_w, trk, min_size=14)
     # the rule and author follow the title down; a long title must leave them
     # clear of the imprint at the foot (or the edge)
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     floor = y0 + WRAP_SAFE * inch
     if (meta.get('cover_studio') or meta.get('publisher') or '').strip():
         st0 = tpl.get('studio', {})
@@ -1713,7 +1732,7 @@ def _design_minimal(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     rl = w * _num(mn.get('rule_len', 0.09), 0.09)
     canv.line(cx - rl, ry, cx + rl, ry)
 
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     if accent:
         ac = tpl.get('accent', {})
         canv.setFillColor(_pal_color(tpl, mn.get('author_color', 'muted')))
@@ -1722,7 +1741,7 @@ def _design_minimal(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
                         _num(ac.get('tracking', 3.0), 3.0))
 
     st = tpl.get('studio', {})
-    studio = (meta.get('cover_studio') or meta.get('publisher') or '').upper()
+    studio = _up(meta.get('cover_studio') or meta.get('publisher') or '')
     if studio:
         canv.setFillColor(_pal_color(tpl, mn.get('studio_color', 'muted')))
         _tracked_centre(canv, cx, y0 + h * _num(st.get('y', 0.06), 0.06), studio,
@@ -1759,20 +1778,20 @@ def _design_stripe(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     tw = w - band_w - 0.8 * inch
 
     cc = tpl.get('collection', {})
-    coll = (meta.get('cover_collection') or '').upper()
+    coll = _up(meta.get('cover_collection') or '')
     if coll:
         canv.setFillColor(_pal_color(tpl, sp.get('series_color', 'muted')))
         _tracked_left(canv, tx0, y0 + h * _num(sp.get('series_y', 0.88), 0.88), coll,
                       cf['serif'], cc.get('size', 11), cc.get('tracking', 3.0))
 
-    title = (meta.get('title') or '').upper()
+    title = _up(meta.get('title') or '')
     tt = tpl.get('title', {})
     trk = _num(sp.get('title_tracking', tt.get('tracking', 0.5)), 0.5)
     lines, tsize = _fit_title_lines(title, cf['display'], _num(sp.get('title_size', 44), 44),
                                     tw, trk, min_size=18)
     # the author follows the title down; a long title must leave it clear of the
     # imprint at the foot (or the edge)
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     floor = y0 + WRAP_SAFE * inch
     if (meta.get('cover_studio') or meta.get('publisher') or '').strip():
         st0 = tpl.get('studio', {})
@@ -1798,7 +1817,7 @@ def _design_stripe(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
         last_y = yy
         yy -= leading
 
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     if accent:
         ac = tpl.get('accent', {})
         canv.setFillColor(_pal_color(tpl, sp.get('author_color', 'muted')))
@@ -1807,7 +1826,7 @@ def _design_stripe(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
                       _num(ac.get('tracking', 2.0), 2.0))
 
     st = tpl.get('studio', {})
-    studio = (meta.get('cover_studio') or meta.get('publisher') or '').upper()
+    studio = _up(meta.get('cover_studio') or meta.get('publisher') or '')
     if studio:
         canv.setFillColor(_pal_color(tpl, sp.get('studio_color', 'muted')))
         _tracked_left(canv, tx0, y0 + h * _num(st.get('y', 0.06), 0.06), studio,
@@ -1859,21 +1878,21 @@ def _design_postcard(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     canv.restoreState()
 
     cc = tpl.get('collection', {})
-    coll = (meta.get('cover_collection') or '').upper()
+    coll = _up(meta.get('cover_collection') or '')
     if coll:
         canv.setFillColor(_pal_color(tpl, pc.get('series_color', 'muted')))
         _tracked_centre(canv, cx, y0 + h * _num(pc.get('series_y', 0.365), 0.365), coll,
                         cf['serif'], cc.get('size', 11), cc.get('tracking', 3.4))
 
     inner_w = w - 1.4 * inch
-    title = (meta.get('title') or '').upper()
+    title = _up(meta.get('title') or '')
     tt = tpl.get('title', {})
     trk = _num(pc.get('title_tracking', tt.get('tracking', 0.8)), 0.8)
     lines, tsize = _fit_title_lines(title, cf['display'], _num(pc.get('title_size', 30), 30),
                                     inner_w, trk, min_size=14)
     # the author follows the title down; a long title must leave it clear of
     # the imprint at the foot (or the edge)
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     floor = y0 + WRAP_SAFE * inch
     if (meta.get('cover_studio') or meta.get('publisher') or '').strip():
         st0 = tpl.get('studio', {})
@@ -1899,7 +1918,7 @@ def _design_postcard(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
         last_y = yy
         yy -= leading
 
-    accent = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    accent = _up(meta.get('cover_accent') or meta.get('author') or '')
     if accent:
         ac = tpl.get('accent', {})
         canv.setFillColor(_pal_color(tpl, pc.get('author_color', 'muted')))
@@ -1908,7 +1927,7 @@ def _design_postcard(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
                         _num(ac.get('tracking', 2.0), 2.0))
 
     st = tpl.get('studio', {})
-    studio = (meta.get('cover_studio') or meta.get('publisher') or '').upper()
+    studio = _up(meta.get('cover_studio') or meta.get('publisher') or '')
     if studio:
         canv.setFillColor(_pal_color(tpl, pc.get('studio_color', 'muted')))
         _tracked_centre(canv, cx, y0 + h * _num(st.get('y', 0.06), 0.06), studio,
@@ -1936,6 +1955,7 @@ def _paint_cover_front(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     (x0,y0,w,h) is the trimmed panel, which type is laid out in; `bleed` is the
     printed rectangle round it on a wrap, which flat grounds and full-height
     bands fill so the cut can wander without showing what is underneath."""
+    _use_lang(meta)
     fn = _COVER_DESIGNS.get(tpl.get('design') or 'classic-frame', _paint_cover_panel)
     safe = 0.125 * inch
     _FRONT.bounds = (x0 + safe, x0 + w - safe)
@@ -1955,6 +1975,7 @@ def _paint_back_panel(canv, tpl, cf, meta, x0, y0, w, h):
 
     Returns True when the blurb is longer than the panel holds above the
     barcode (what fits is drawn), so the wrap can say so."""
+    _use_lang(meta)
     cx = x0 + w / 2.0
     canv.saveState()
     bx0, by0, bx1, by1, gap = _paint_border(canv, tpl, x0, y0, w, h)
@@ -1968,7 +1989,7 @@ def _paint_back_panel(canv, tpl, cf, meta, x0, y0, w, h):
         return y0 + h * frac
 
     cc = tpl.get('collection', {})
-    coll = (meta.get('cover_collection') or '').upper()
+    coll = _up(meta.get('cover_collection') or '')
     if coll:
         canv.setFillColor(_pal_color(tpl, cc.get('color', 'gold')))
         _source(canv, 'label', coll)
@@ -2078,7 +2099,7 @@ def _paint_back_panel(canv, tpl, cf, meta, x0, y0, w, h):
 
     # studio footer — centred in the space to the LEFT of the barcode so they never collide
     st = tpl.get('studio', {})
-    studio = (meta.get('cover_studio') or meta.get('publisher') or '').upper()
+    studio = _up(meta.get('cover_studio') or meta.get('publisher') or '')
     if studio:
         foot_cx = (bx0 + gap + (bxr - 0.12 * inch)) / 2.0
         # measured into the room left of the box, not just centred there
@@ -2101,6 +2122,7 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
     title heads the front flap, the way a jacket does, because the flap is what
     a browser reads with the book open in their hands.
     """
+    _use_lang(meta)
     pad = min(0.42 * inch, w * 0.14)
     colw = w - 2 * pad
     if colw <= 24:                       # a flap too narrow to set type in
@@ -2111,7 +2133,7 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
 
     top = y0 + h - 0.9 * inch
     if side == 'front':
-        title = (meta.get('title') or '').upper()
+        title = _up(meta.get('title') or '')
         if title:
             canv.setFillColor(_pal_color(tpl, tpl.get('title', {}).get('color', 'gold')))
             for ln in _wrap_tracked(title, cf['display'], 13, colw, 1.2):
@@ -2160,7 +2182,7 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
                 yy -= lead
 
     st = tpl.get('studio', {})
-    studio = (meta.get('cover_studio') or meta.get('publisher') or '').upper()
+    studio = _up(meta.get('cover_studio') or meta.get('publisher') or '')
     if studio:
         canv.setFillColor(_pal_color(tpl, st.get('color', 'muted')))
         _tracked_centre(canv, cx, y0 + 0.55 * inch, studio,
@@ -2236,10 +2258,11 @@ def _spine_layout(title, author, font, w, h):
 def _paint_spine(canv, tpl, cf, meta, x0, y0, w, h, draw_text=True):
     """Rotated spine text (title + author), if allowed and wide enough to carry it.
     Returns whether any was drawn."""
+    _use_lang(meta)
     if not draw_text or w < 0.10 * inch:   # retailer minimum not met, or physically too thin
         return False
-    title = (meta.get('title') or '').upper()
-    author = (meta.get('cover_accent') or meta.get('author') or '').upper()
+    title = _up(meta.get('title') or '')
+    author = _up(meta.get('cover_accent') or meta.get('author') or '')
     if not title and not author:
         return False
     if not title:                          # an author alone is set the way a title would be
@@ -2326,6 +2349,7 @@ def build_cover_wrap(tpl, cf, meta, dims, out_path, guides=False, canv=None):
 
     Returns the finished wrap dimensions (inches) and whether spine text was drawn.
     """
+    _use_lang(meta)
     from reportlab.pdfgen import canvas as _canvas
     g = wrap_geometry(dims)
     jacket = g['binding'] == 'jacket'
@@ -3960,7 +3984,7 @@ class BookDoc(BaseDocTemplate):
             canv.setFillGray(0.2)
             txt = self._running_head(recto)
             if rh.get('caps'):
-                txt = txt.upper()
+                txt = _up(txt)
             canv.drawCentredString(cx, y, self._fit_head(txt, rh['size'], tw))
 
         self._draw_footnotes(canv, page)
@@ -4069,7 +4093,7 @@ def _styles(preset, fonts):
 
 
 _TAG_RE = re.compile(r'<[^>]+>')
-_NOTE_MARK_RE = re.compile(r'<note n="(\d+)" id="[\w\-]+"/>')
+_NOTE_MARK_RE = re.compile(r'<note n="(\d+)" id="' + _MS_NAME + r'+"/>')
 # the same number once _apply_note_markers has made it a linked <super>
 # the rendered marker, with or without its link — a footnote's marker has no
 # anchor to point at, and the opening-paragraph fix has to catch both forms
@@ -4298,7 +4322,7 @@ def _ep_dfont(fonts, dateline_style):
 # what an `{index: …}` and a `{#name}` leave in paragraph markup: the
 # destination and the callbacks that report where they were drawn
 _MARKER_TAGS_RE = re.compile(
-    r'<a name="[\w\-]+"/>|<onDraw name="_ts_(?:index|anchor)" label="[\w\-]+"/>')
+    r'<a name="' + _MS_NAME + r'+"/>|<onDraw name="_ts_(?:index|anchor)" label="' + _MS_NAME + r'+"/>')
 _NOTE_REF_RE = re.compile(
     r'<a href="[^"]*"><super[^>]*>\d+</super></a>|<super[^>]*>\d+</super>|'
     + _MARKER_TAGS_RE.pattern)
@@ -4322,7 +4346,7 @@ def _caps_keep_notes(markup, keep_links=False):
     import html as _html
     out, pos = [], 0
     def caps(t):
-        return _ep_esc(_html.unescape(_EP_TAG_RE.sub('', t)).upper())
+        return _ep_esc(_up(_html.unescape(_EP_TAG_RE.sub('', t))))
     keep = (re.compile(_NOTE_REF_RE.pattern + '|' + _LINK_TAG_RE.pattern)
             if keep_links else _NOTE_REF_RE)
     for m in keep.finditer(markup):
@@ -4341,7 +4365,7 @@ def _ep_esc(s):
 
 
 def _ep_dtext(s, dateline_style):
-    return _ep_esc(s.upper() if dateline_style == 'smallcaps' else s)
+    return _ep_esc(_up(s) if dateline_style == 'smallcaps' else s)
 
 
 def _render_letter_block(block_paras, attrs, db, fonts, st, avail_w, hyph,
@@ -4553,7 +4577,7 @@ def _render_telegram_block(block_paras, attrs, db, fonts, st, avail_w, hyph,
     rows    = [[Paragraph('TELEGRAM', banner_s)]]
     n_hdr   = 1
     if to_val:
-        rows.append([Paragraph(f'To: {_ep_esc(to_val.upper())}', meta_s)])
+        rows.append([Paragraph(f'To: {_ep_esc(_up(to_val))}', meta_s)])
         n_hdr = 2
     for _, text in block_paras:
         rows.append([Paragraph(_caps_keep_notes(text), body_s)])
@@ -4598,7 +4622,7 @@ def _render_newspaper_block(block_paras, attrs, db, fonts, st, avail_w, hyph,
 
     headline = attrs.get('headline', '').strip()
     if headline:
-        out += [Paragraph(_ep_esc(headline.upper()), hl_s), Spacer(1, 3)]
+        out += [Paragraph(_ep_esc(_up(headline)), hl_s), Spacer(1, 3)]
 
     byline_parts = [p for p in (attrs.get('source', '').strip(),
                                  attrs.get('date',   '').strip()) if p]
@@ -4634,7 +4658,7 @@ def _render_redacted_block(block_paras, attrs, db, fonts, st, avail_w, hyph,
     classification = attrs.get('classification', '').strip()
     rows = []
     if classification:
-        rows.append([Paragraph(_ep_esc(classification.upper()), class_s)])
+        rows.append([Paragraph(_ep_esc(_up(classification)), class_s)])
     for _, text in block_paras:
         t = _hyphenate_markup(text, hyph) if hyph else text
         rows.append([Paragraph(t, body_s)])
@@ -5708,14 +5732,14 @@ def _upper_text(text, font=None):
     cmap = _face_cmap(font) if font else None
     if cmap and 0x1E9E in cmap:
         text = text.replace('ß', 'ẞ')
-    out = text.upper()
+    out = _up(text)
     return re.sub(r'&([A-Z]+|#X?[0-9A-F]+);', lambda m: '&' + m.group(1).lower() + ';', out)
 
 
 def _caps_markup(text):
     """Upper-case the text between tags, leaving the markup itself alone (an
     entity like `&amp;` is upper-cased too, so it is put back)."""
-    out = re.sub(r'(^|>)([^<]+)', lambda m: m.group(1) + m.group(2).upper(), text)
+    out = re.sub(r'(^|>)([^<]+)', lambda m: m.group(1) + _up(m.group(2)), text)
     return re.sub(r'&([A-Z]+|#X?[0-9A-F]+);', lambda m: '&' + m.group(1).lower() + ';', out)
 
 
@@ -6575,8 +6599,8 @@ def _anchor_tag(name):
     return f'<a name="{name}"/><onDraw name="_ts_anchor" label="{name}"/>'
 
 
-_ANCHOR_DRAW_RE = re.compile(r'<onDraw name="_ts_anchor" label="([\w\-]+)"/>')
-_ANCHOR_PAIR_RE = re.compile(r'<a name="[\w\-]+"/><onDraw name="_ts_anchor" label="[\w\-]+"/>')
+_ANCHOR_DRAW_RE = re.compile(r'<onDraw name="_ts_anchor" label="(' + _MS_NAME + r'+)"/>')
+_ANCHOR_PAIR_RE = re.compile(r'<a name="' + _MS_NAME + r'+"/><onDraw name="_ts_anchor" label="' + _MS_NAME + r'+"/>')
 
 
 def _anchors_after_word(markup):
@@ -8260,6 +8284,7 @@ def build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
     (the page count it reports is what a spine gets cut from), no links, form
     fields flattened - only the CMYK conversion is let go.
     """
+    _use_lang(meta)
     try:
         _FLOOR.size = float(preset.get('min_text_size') or 0)
     except (TypeError, ValueError):
