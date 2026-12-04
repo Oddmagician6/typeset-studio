@@ -8,6 +8,79 @@ line here.
 
 ---
 
+## 1.16.5 — 4 December 2026
+
+A bug-fix release: round ten of the bug hunt, covering the PDF files
+themselves, books in languages other than English, and Rich mode.
+
+### Fixed
+
+**Since 1.16.4**
+
+- A table with an anchor in its caption but no rows builds the PDF.
+- Unusual column widths (`widths="0,0,1"`) or header counts (`header="²"`)
+  no longer stop a build.
+- A note cited only from another note in a full-bleed picture's caption
+  prints, and a note cited both in the text and on pictures prints once, at
+  its first citation in the text.
+- A drop cap after an opening quote keeps its link.
+- A tall row no longer stops a table's header repeating on later pages, and
+  a table caption carried to the next page marks that page in the ebook's
+  page list.
+- Full-page pictures in the ebook fill the page again instead of taking the
+  default figure width.
+- A page reference inside a link in the Foreword no longer breaks the
+  ebook, and the ebook checks name page references there that point
+  nowhere.
+- Pasting table cells copied from a web page into Rich mode keeps each row
+  together.
+
+**PDF files**
+
+- A full-bleed picture opening a chapter no longer leaves a blank page
+  before it, and the chapter's bookmark lands on the picture.
+- A part title running over two pages bookmarks its first page.
+- Your own anchors (`{#ts-ol-1}`) can no longer take over the PDF's
+  bookmarks or index links.
+- Cover wraps carry trim and bleed boxes, and the book's title, author and
+  language.
+- A damaged font on a cover wrap shows up in the cover checks instead of
+  stopping Send to print, and the package checks name live transparency on
+  a wrap.
+- Fillable fields stop at the trim, and the print checks look at every
+  page and at fillable fields.
+
+**Other languages**
+
+- A footnote label with an accent typed as a separate mark (or a Hindi
+  vowel sign) is read as a note instead of printed as text.
+- Small capitals and running heads follow the book's language: Turkish `i`
+  becomes `İ`, and Greek drops its accents.
+- Titles spelled with the same accents typed two different ways link to
+  the same chapter.
+- Anchors and page references can start with an accented letter
+  (`{#étape}`).
+- The ebook's part pages and Notes landmark use the style's own words.
+- The language field refuses malformed codes, and Generate names a language
+  typo instead of quietly making an English book.
+- The continuity check compares accented and Cyrillic names.
+
+**Rich mode**
+
+- Opening a book in Rich mode and closing the tab without editing no longer
+  saves it, so a book made from a Word file keeps its link to that file.
+- Pasting a poem or picture mid-paragraph keeps the text after the cursor.
+- Copying a table within Rich mode keeps the table and its settings, and a
+  copied page reference keeps its link.
+- The Chapter button on a chapter heading keeps its byline and tagline.
+- Pasting several table rows or list lines as plain text keeps them on
+  separate lines.
+- Rich mode keeps a poem title containing `width="…"`, an escaped `]` in an
+  index term or a stat-block link, a `\#` line just after a footnote, and a
+  `\\|` in an anthology title.
+- Outline jumps land on the right place in a book with `---` inside a stat
+  block.
+
 ## 1.16.4 — 30 November 2026
 
 A bug-fix release: round nine of the bug hunt, covering tables and lists,
