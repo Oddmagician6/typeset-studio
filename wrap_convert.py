@@ -594,7 +594,9 @@ def _text_element(group, sheet, notes, fonts):
         if src.get('leading'):
             lead = float(src['leading'])
         blank = src.get('gap') if any(not ln.strip() for ln in lines) else None
-        keep = bool(re.search(r'\S {2,}\S', text))
+        # only a label, which the template draws as typed: a blurb or a title
+        # goes through the word wrapper, which closed its gaps up (bug hunt 46.12)
+        keep = src.get('role') == 'label' and bool(re.search(r'\S {2,}\S', text))
         if any(_width(wd, rl_font, size, tc) > box for wd in text.split()):
             notes.append(f'A word in the {src["role"]} is too long for its frame: the template '
                          'broke it between letters, the design keeps it whole. Widen its box '

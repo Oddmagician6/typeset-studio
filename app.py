@@ -4081,8 +4081,10 @@ def _wrap_dims(form, pages):
     pages = bound_pages(retailer, pages)
     # a case spine carries the boards as well as the paper — and a jacket wraps
     # that same case, so it takes the same spine
-    spine_w = pages * ppi + (_f(form, 'wrap_board', HARDCOVER['board'])
-                             if (hard or jacket) else 0.0)
+    # (the board field sits in the hardcover row, hidden for a jacket: a
+    # jacket takes the shared allowance, as Cover specs and the designer do)
+    spine_w = pages * ppi + (_f(form, 'wrap_board', HARDCOVER['board']) if hard
+                             else HARDCOVER['board'] if jacket else 0.0)
     a = _allowances(retailer, binding)
     dims = {
         'trim_w': trim_w,
@@ -4260,10 +4262,13 @@ def _wrap_front_path(proj):
 
 
 def _wrap_front_cache_key(design, dims):
-    """What a rendered front was cut from: the geometry and the design."""
+    """What a rendered front was cut from: the geometry, the design, and the
+    pictures and fonts it draws - a font deleted from the library left the old
+    front, title and all, in every rebuild (bug hunt 46.11)."""
     return json.dumps({'dims': dims,
                        'design': hashlib.sha1(json.dumps(design, sort_keys=True, default=str)
-                                              .encode('utf-8')).hexdigest()},
+                                              .encode('utf-8')).hexdigest(),
+                       'assets': wrap_design.asset_stamp(design)},
                       sort_keys=True, default=str)
 
 
@@ -7625,7 +7630,9 @@ def _wrap_warnings(res, glyphs=None):
     its fonts don't have - for Cover Studio and Send to print alike."""
     out = []
     for where in res.get('overflow', []):
-        foot = 'the barcode area' if where == 'back cover' else 'the bottom of the flap'
+        foot = {'back cover': 'the barcode area or the edge of the panel',
+                'front cover': 'the footer, so its last lines are left off'}.get(
+                    where, 'the bottom of the flap')
         out.append(f'The {where} copy is too long to fit: it runs past {foot}. '
                    'Shorten it.')
     glyphs = res.get('glyphs_missing') if glyphs is None else glyphs

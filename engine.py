@@ -180,6 +180,11 @@ def _tracked_centre(canv, cx, y, text, font, size, tracking=0.0):
     if bounds:
         half = min(cx - bounds[0], bounds[1] - cx)
         size, tracking = _front_fit(cx - half, cx + half, text, font, size, tracking)
+        if _line_w(text, font, size, tracking) > 2 * half > 0:
+            # still too wide at the smallest size: what fits is drawn and the
+            # wrap told, or the line ran across the spine (bug hunt 46.5)
+            text = _break_overlong([text], font, size, 2 * half, tracking)[0].rstrip()
+            _FRONT.over = True
     w = stringWidth(text, font, size) + tracking * max(len(text) - 1, 0)
     to = canv.beginText(cx - w / 2.0, y)
     to.setFont(font, size)
@@ -203,6 +208,11 @@ def _fit_line(text, font, size, max_w, tracking=0.0, min_size=5.0):
     if width(nsz, ntr) > max_w:
         ntr = 0.0
     return nsz, ntr
+
+
+def _line_w(text, font, size, tracking=0.0):
+    """A line's set width with its letterspacing."""
+    return stringWidth(text, font, size) + tracking * max(len(text) - 1, 0)
 
 
 def _break_overlong(lines, font, size, max_w, tracking=0.0):
@@ -693,20 +703,32 @@ def _sized(path, w, h):
         return src
 
 
-def _draw_image_cover(canv, path, x0, y0, w, h):
+def _draw_image_cover(canv, path, x0, y0, w, h, trim=None):
     """Draw an image cover-fit (fill then crop) into (x0,y0,w,h), clipped to the rect.
-    Shared by the full-bleed background and the postcard family's inset panel."""
+    Shared by the full-bleed background and the postcard family's inset panel.
+
+    `trim` (x, y, w, h) is the visible panel inside a printed rectangle that
+    runs further on one side than the other (a case's turn-in is on the
+    fore-edge only): the art is centred on the panel, not the print, and grown
+    just enough to still cover the print, so it doesn't drift toward the fold."""
     try:
         from reportlab.lib.utils import ImageReader
         ir = ImageReader(_upright(path))
         iw, ih = ir.getSize()
-        scale = max(w / iw, h / ih) if iw and ih else 1.0
+        if trim:
+            cx, cy = trim[0] + trim[2] / 2.0, trim[1] + trim[3] / 2.0
+        else:
+            cx, cy = x0 + w / 2.0, y0 + h / 2.0
+        # the half-extents round the centre the art has to reach
+        hw = max(cx - x0, x0 + w - cx, 0.0)
+        hh = max(cy - y0, y0 + h - cy, 0.0)
+        scale = max(2 * hw / iw, 2 * hh / ih) if iw and ih else 1.0
         dw, dh = iw * scale, ih * scale                  # cover-fit: fill then crop
         canv.saveState()
         p = canv.beginPath()
         p.rect(x0, y0, w, h)
         canv.clipPath(p, stroke=0, fill=0)
-        canv.drawImage(ir, x0 + (w - dw) / 2.0, y0 + (h - dh) / 2.0,
+        canv.drawImage(ir, cx - dw / 2.0, cy - dh / 2.0,
                        width=dw, height=dh, mask='auto')
         canv.restoreState()
     except Exception:
@@ -864,7 +886,7 @@ def _paint_image_front(canv, cf, meta, x0, y0, w, h, trim):
     off-centre. The art itself runs to the outer edge, because anything short
     of that prints a white sliver when the trim wanders.
     """
-    _draw_image_cover(canv, _front_art(meta), x0, y0, w, h)
+    _draw_image_cover(canv, _front_art(meta), x0, y0, w, h, trim=trim)
     if not meta.get('cover_overlay'):
         return
     tx, ty, tw, th = trim
@@ -903,7 +925,8 @@ def _paint_background(canv, tpl, x0, y0, w, h, bleed=None):
     if isinstance(img, str) and img.strip():
         path = _cover_asset_path(img.strip())
         if path and os.path.exists(path):
-            _draw_image_cover(canv, path, bx, by, bw, bh)
+            _draw_image_cover(canv, path, bx, by, bw, bh,
+                              trim=(x0, y0, w, h) if bleed else None)
     vig = _num(bg.get('vignette', 0))
     if vig > 0:
         _paint_vignette(canv, x0, y0, w, h, min(vig, 1.0), bleed)
@@ -1016,6 +1039,10 @@ def _paint_emblems(canv, tpl, x0, y0, w, h):
             iw, ih = ir.getSize()
             tw = max(_num(em.get('w', 0.7), 0.7), 0.1) * inch
             th = tw * (ih / iw) if iw else tw
+            # no larger than the panel inside its margins: an 8" emblem in a
+            # corner slot painted across the spine onto the back (bug hunt 46.8)
+            k = min(1.0, max(w - 2 * margin, 1.0) / tw, max(h - 2 * margin, 1.0) / th)
+            tw, th = tw * k, th * k
             fx, fy = _slot_xy(em.get('slot'), x0, y0, w, h, tw, th, margin)
             canv.drawImage(ir, fx, fy, width=tw, height=th,
                            preserveAspectRatio=True, mask='auto')
@@ -1181,10 +1208,30 @@ def _paint_cover_panel(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
                               ew, ep.get('tracking', 0.2))
         canv.setFillColor(_pal_color(tpl, ep.get('color', 'muted')))
         yy = yat(lay.get('epigraph', ep.get('top', 0.375)))
+        # the lowest baseline the epigraph may take: clear of the series line
+        # and the imprint below it and inside the safe zone - every line was
+        # drawn, through the footer and off the sheet (bug hunt 46.9)
+        esz, elead = ep.get('size', 10.5), ep.get('leading', 15)
+        efloor = y0 + WRAP_SAFE * inch
+        if coll and yat(cc.get('bottom', 0.115)) < yy:
+            efloor = max(efloor, _floor_above(yat(cc.get('bottom', 0.115)), cf['serif'],
+                                              cc.get('size', 12.5) * 0.82))
+        st0 = tpl.get('studio', {})
+        if (meta.get('cover_studio') or meta.get('publisher') or '').strip() \
+                and yat(st0.get('y', 0.088)) < yy:
+            efloor = max(efloor, _floor_above(yat(st0.get('y', 0.088)), cf['serif'],
+                                              st0.get('size', 8.5)))
+        efloor += _depth(cf['italic'], esz)[1]
+        while esz > 7 and yy - (len(lines) - 1) * elead < efloor:
+            esz -= 0.5
+            elead = ep.get('leading', 15) * esz / ep.get('size', 10.5)
+            lines = _wrap_tracked(epi, cf['italic'], esz, ew, ep.get('tracking', 0.2))
         for ln in lines:
-            _tracked_centre(canv, cx, yy, ln, cf['italic'],
-                            ep.get('size', 10.5), ep.get('tracking', 0.2))
-            yy -= ep.get('leading', 15)
+            if yy < efloor - 0.01:
+                _FRONT.over = True
+                break
+            _tracked_centre(canv, cx, yy, ln, cf['italic'], esz, ep.get('tracking', 0.2))
+            yy -= elead
 
     # collection (bottom) + studio footer
     if coll:
@@ -1354,6 +1401,9 @@ def _tracked_left(canv, x, y, text, font, size, tracking=0.0):
     bounds = getattr(_FRONT, 'bounds', None)
     if bounds:
         size, tracking = _front_fit(x, bounds[1], text, font, size, tracking)
+        if _line_w(text, font, size, tracking) > bounds[1] - x > 0:
+            text = _break_overlong([text], font, size, bounds[1] - x, tracking)[0].rstrip()
+            _FRONT.over = True
     to = canv.beginText(x, y)
     to.setFont(font, size)
     to.setCharSpace(tracking)
@@ -1959,10 +2009,13 @@ def _paint_cover_front(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     fn = _COVER_DESIGNS.get(tpl.get('design') or 'classic-frame', _paint_cover_panel)
     safe = 0.125 * inch
     _FRONT.bounds = (x0 + safe, x0 + w - safe)
+    _FRONT.over = False
     try:
         fn(canv, tpl, cf, meta, x0, y0, w, h, bleed=bleed)
     finally:
         _FRONT.bounds = None
+    # True when a painter had to leave copy off the panel
+    return _FRONT.over
 
 
 # the back-cover photo's printed size, set where it is drawn, for the wrap's
@@ -1993,8 +2046,15 @@ def _paint_back_panel(canv, tpl, cf, meta, x0, y0, w, h):
     if coll:
         canv.setFillColor(_pal_color(tpl, cc.get('color', 'gold')))
         _source(canv, 'label', coll)
-        _tracked_centre(canv, cx, yat(0.86), coll,
-                        cf['serif'], cc.get('size', 12.5) * 0.85, cc.get('tracking', 3.4))
+        # one centred line inside the frame: drawn at its template size it ran
+        # across the spine fold (bug hunt 46.5); what still can't fit is flagged
+        cw = (bx1 - bx0) - 2 * gap
+        csz, ctr = _fit_line(cover_clean(coll), cf['serif'], cc.get('size', 12.5) * 0.85,
+                             cw, cc.get('tracking', 3.4))
+        if _line_w(cover_clean(coll), cf['serif'], csz, ctr) > cw:
+            overflow = True
+            coll = _break_overlong([cover_clean(coll)], cf['serif'], csz, cw, ctr)[0]
+        _tracked_centre(canv, cx, yat(0.86), coll, cf['serif'], csz, ctr)
         _source(canv)
 
     # where the photo goes, worked out before the blurb is laid out: it is
@@ -2136,9 +2196,16 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
         title = _up(meta.get('title') or '')
         if title:
             canv.setFillColor(_pal_color(tpl, tpl.get('title', {}).get('color', 'gold')))
-            for ln in _wrap_tracked(title, cf['display'], 13, colw, 1.2):
-                _tracked_centre(canv, cx, top, ln, cf['display'], 13, 1.2)
-                top -= 17
+            # a word wider than the flap kept its line and spilled over both
+            # folds (bug hunt 46.6): it steps down to 9 pt, then breaks
+            tsz = 13.0
+            lines = _wrap_tracked(title, cf['display'], tsz, colw, 1.2)
+            while tsz > 9 and any(_line_w(ln, cf['display'], tsz, 1.2) > colw for ln in lines):
+                tsz -= 1
+                lines = _wrap_tracked(title, cf['display'], tsz, colw, 1.2)
+            for ln in _break_overlong(lines, cf['display'], tsz, colw, 1.2):
+                _tracked_centre(canv, cx, top, ln, cf['display'], tsz, 1.2)
+                top -= tsz + 4
             top -= 10
         body = ((meta.get('cover_jacket_blurb') or '').strip()
                 or (meta.get('cover_blurb') or '').strip())
@@ -2157,6 +2224,12 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
                 iw, ih = ir.getSize()
                 tw = min(max(meta.get('cover_back_image_w', 1.5), 0.25) * inch, colw)
                 thh = tw * (ih / iw) if iw else tw
+                # a tall picture is fitted by its height as well, above the
+                # imprint (bug hunt 46.7): fitted by width only it ran off the sheet
+                has_studio = bool(_up(meta.get('cover_studio') or meta.get('publisher') or ''))
+                room = top - (y0 + (0.55 * inch + 12 if has_studio else 0.4 * inch))
+                if thh > room > 0:
+                    tw, thh = tw * room / thh, room
                 canv.drawImage(ir, cx - tw / 2.0, top - thh, width=tw, height=thh,
                                preserveAspectRatio=True, mask='auto')
                 _BACK_IMG.size = (tw / inch, thh / inch)
@@ -2391,8 +2464,11 @@ def build_cover_wrap(tpl, cf, meta, dims, out_path, guides=False, canv=None):
         _paint_image_front(c, cf, meta, *front_bleed, (front_x, edge, pw, ph))
     else:
         _paint_background(c, tpl, front_x, edge, pw, ph, bleed=front_bleed)
-        _paint_cover_front(c, tpl, cf, meta, front_x, edge, pw, ph, bleed=front_bleed)
+        front_over = _paint_cover_front(c, tpl, cf, meta, front_x, edge, pw, ph,
+                                        bleed=front_bleed)
     overflow = ['back cover'] if back_over else []
+    if not art and front_over:
+        overflow.append('front cover')
     if flap:
         if _paint_flap(c, tpl, cf, meta, edge, edge, flap, ph, 'back'):
             overflow.append('back flap')

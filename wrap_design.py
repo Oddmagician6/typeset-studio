@@ -1116,7 +1116,69 @@ def print_warnings(design, g):
     if short:
         out.append('Reaches the edge but stops short of the bleed, so a sliver of what is '
                    'underneath may show where it is cut: ' + ', '.join(short))
+    # text across a fold or the trim: the designer's "Outside the safe zone"
+    # (bug hunt 46.10), which the package used to leave out
+    if not g.get('page'):
+        outside = [label_text(el) for el in design.get('elements', [])
+                   if el.get('type') == 'text' and not el.get('hidden')
+                   and el.get('anchor', 'sheet') != 'sheet' and _outside_safe(g, el)]
+        if outside:
+            out.append('Outside the safe zone, so it may be trimmed or fall on a fold: '
+                       + ', '.join(outside) + '. Move it in the Wrap designer.')
     return out
+
+
+def label_text(el):
+    """A text element's name in a warning, as the designer gives it."""
+    if el.get('label'):
+        return str(el['label'])
+    return '"' + str(el.get('text', ''))[:28] + '"'
+
+
+def text_bbox(g, el):
+    """A text element's box on the sheet (x, y, w, h; inches, y down), measured
+    the way static/wrap_designer.js bbox measures it."""
+    x, y, _, _ = el_rect(g, el)
+    lines = break_lines(el)
+    step = el['size'] * (el.get('leading') or 1.2)
+    blank = blank_of(el)
+    h = sum(step * (1.0 if ln.strip() else blank) for ln in lines) / 72.0
+    if el.get('w'):
+        w = el['w']
+    else:
+        w = max([line_width(ln, el) for ln in lines] + [0.0]) / 72.0
+        if el.get('align') == 'center':
+            x -= w / 2.0
+        elif el.get('align') == 'right':
+            x -= w
+    if el.get('rotate') == 90:
+        rx, ry, _, _ = el_rect(g, el)
+        return rx - h, ry, h, w
+    return x, y, w, h
+
+
+def _outside_safe(g, el):
+    """Whether a panel-anchored text element leaves its safe zone (the
+    designer's safeBox: WRAP_SAFE in from trim and folds, the spine's own)."""
+    try:
+        bx, by, bw, bh = text_bbox(g, el)
+    except Exception:
+        return False
+    s = engine.WRAP_SAFE
+    a = el.get('anchor')
+    ox, _ = origin(g, a)
+    pw = panel_width(g, a)
+    inset = min(engine.WRAP_SPINE_SAFE, pw / 2.0) if a == 'spine' else s
+    x0, x1 = ox + inset, ox + pw - inset
+    mid = bx + bw / 2.0
+    if g.get('flap') and mid < g['back_x']:
+        x0, x1 = g['edge'] + s, g['back_x'] - s
+    elif g.get('flap') and mid > g['front_x'] + g['panel_w']:
+        x0 = g['front_x'] + g['panel_w'] + s
+        x1 = g['front_x'] + g['panel_w'] + g['flap'] - s
+    y0, y1 = g['edge'] + s, g['edge'] + g['panel_h'] - s
+    eps = 0.005
+    return bx < x0 - eps or bx + bw > x1 + eps or by < y0 - eps or by + bh > y1 + eps
 
 
 def render_front(design, dims, out_path, dpi=300):
