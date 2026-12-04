@@ -55,6 +55,43 @@ def side_of(attrs):
     return _SIDES.get(str((attrs or {}).get('side', '')).strip().lower(), 'any')
 
 
+def _block_end(lines, i, kind, fence_ahead):
+    """(j, closed) for the block opening on line i: j its closing fence's line
+    when closed, else the line the parser ends it at.
+
+    A block runs to its closing ~~~, or - its ~~~ missing - to the next
+    opening fence, a chapter heading or the end, where the parser closes it.
+    Read to the chapter, the heading and the chapter's prose went into the
+    page piece, and taking the page off the plan deleted the chapter."""
+    import manuscript
+    n = len(lines)
+    j = i + 1
+    while j < n:
+        m = FENCE_RE.match(lines[j])
+        if m:
+            return j, not m.group(1).strip()
+        if manuscript.CHAPTER_RE.match(lines[j]) and not fence_ahead[j] and not (
+                kind == 'statblock' and not any(s.strip() for s in lines[i + 1:j])):
+            return j, False
+        j += 1
+    return j, False
+
+
+def _openings(lines):
+    """The lines that open a block, read as `split` (and the parser) read them."""
+    import manuscript
+    fence_ahead = manuscript.closed_ahead(lines)
+    out, i, n = [], 0, len(lines)
+    while i < n:
+        if FENCE_RE.match(lines[i]):
+            out.append(i)
+            j, closed = _block_end(lines, i, _header(lines[i])[0], fence_ahead)
+            i = j + 1 if closed else j
+            continue
+        i += 1
+    return out
+
+
 def split(text):
     """The manuscript as pieces: each page fence, and the text between them."""
     lines = (text or '').replace('\r\n', '\n').replace('\r', '\n').split('\n')
@@ -78,21 +115,7 @@ def split(text):
         line = lines[i]
         if FENCE_RE.match(line):
             kind, attrs = _header(line)
-            # a block runs to its closing ~~~, or - its ~~~ missing - to the
-            # next opening fence, a chapter heading or the end, where the
-            # parser closes it. Read to the chapter, the heading and the
-            # chapter's prose went into the page piece, and taking the page
-            # off the plan deleted the chapter
-            j, closed = i + 1, False
-            while j < n:
-                m = FENCE_RE.match(lines[j])
-                if m:
-                    closed = not m.group(1).strip()
-                    break
-                if manuscript.CHAPTER_RE.match(lines[j]) and not fence_ahead[j] and not (
-                        kind == 'statblock' and not any(s.strip() for s in lines[i + 1:j])):
-                    break
-                j += 1
+            j, closed = _block_end(lines, i, kind, fence_ahead)
             if closed:
                 block, nxt = lines[i:j + 1], j + 1
             else:
@@ -124,14 +147,13 @@ def rename(text, old, new, key=lambda s: s):
     """The manuscript with every page fence that places `old` placing `new`
     instead, nothing else touched. `key` compares names (wrap_design.page_name)."""
     lines = (text or '').split('\n')
-    in_block, changed = False, False
-    for i, line in enumerate(lines):
-        if not FENCE_RE.match(line):
-            continue
-        if in_block:
-            in_block = False
-            continue
-        in_block = True
+    changed = False
+    # the opening fences as the parser reads them: toggled open/shut, a page
+    # fence after a block left open read as that block's close, and the
+    # rename missed a placement the book still printed (bug hunt 47.1)
+    plain = [ln.rstrip('\r') for ln in lines]
+    for i in _openings(plain):
+        line = lines[i]
         kind, attrs = _header(line)
         if kind == 'page' and key(attrs.get('src', '')) == key(old):
             # the src the reader found, by the same pattern (a value may hold
@@ -178,11 +200,16 @@ def outline(text):
     must come out the same - checked before a rewrite, so a piece read wrong
     (a chapter carried inside a page piece) can never take text with it."""
     import manuscript
-    out = []
+    out, part = [], None
     for ch in manuscript.parse_markdown(text, smartquotes=False)['chapters']:
         others = [b for b in ch['blocks'] if not (
             b[0] == 'doc_block' and len(b) >= 3 and b[2].get('_type') == 'page'
             and (b[2].get('src') or '').strip())]
+        if ch.get('part') and ch['part'] is not part:
+            # which part each piece is in: a page moved above a part marker
+            # could take the part's other pages out of it (bug hunt 47.2)
+            part = ch['part']
+            out.append(('=== part', part.get('number'), part.get('title')))
         out.append((ch.get('title'), len(others)))
     return [o for o in out if o != (None, 0)]
 

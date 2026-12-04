@@ -3885,7 +3885,9 @@ class BookDoc(BaseDocTemplate):
 
     def _paint_background(self, canv, bg):
         """The style's page background over this page and its bleed."""
-        paint_background(canv, bg, *self._bleed_rect(canv.getPageNumber()))
+        b = self._bleed
+        paint_background(canv, bg, *self._bleed_rect(canv.getPageNumber()),
+                         cover=(-b, -b, self._pw + 2 * b, self._ph + 2 * b))
 
     def handle_flowable(self, flowables):
         f = flowables[0]
@@ -5281,6 +5283,29 @@ def _render_figure_block(block_paras, attrs, preset, fonts, st, avail_w):
         return [SideBreak('any'), img] + caption + [PageBreak()]
     # image and caption must not be separated by a page break
     return [Spacer(1, space), KeepTogether([img] + caption), Spacer(1, space)]
+
+
+def generated_heads(ms, preset):
+    """[(chapter position, words)] for what the PDF prints in the body that the
+    manuscript doesn't write: an untitled chapter's number on its opener page
+    ("Chapter 1"), an untitled part's divider ("Part 2"). A page plan or
+    page-by-page ebook that counts only the manuscript's pages is a page out
+    from there (bug hunt 47.5)."""
+    # a style that doesn't say (a bare stand-in) makes nothing up
+    c = (preset or {}).get('chapter') or {'show_number': False}
+    pd = (preset or {}).get('part_divider') or {'show_number': False}
+    chapters = (ms or {}).get('chapters') or []
+    nums = _ms_numbers(chapters)
+    out, part = [], None
+    for i, ch in enumerate(chapters):
+        p = ch.get('part')
+        if p and p is not part:
+            part = p
+            if not p.get('title') and pd.get('show_number', True):
+                out.append((i, _num_label(pd.get('number_format', 'Part {n}'), p['number'])))
+        if not ch.get('title') and c.get('show_number', True) and nums[i] is not None:
+            out.append((i, _num_label(c.get('number_format', 'Chapter {n}'), nums[i])))
+    return out
 
 
 def chapter_art_src(preset):
@@ -7539,6 +7564,11 @@ def _build_toc(entries, body_start, avail_w, preset, fonts, st):
                 part['number'])), toc_pt))
             last_part = part
 
+        if not e.get('title') and not e.get('label'):
+            # no title and no number: a part's own pages before its first
+            # chapter (bug hunt 47.2) - the part line stands for them
+            continue
+
         # Chapter line with dot leaders
         # the opener's own label: an untitled chapter after an unnumbered
         # prologue is Chapter 1 here too, not its position in the book
@@ -7743,6 +7773,10 @@ def rgb_usage(path):
                 continue
             if '/Image' in obj and '/DeviceRGB' in obj:
                 imgs += 1
+            elif '/ShadingType' in obj and '/DeviceRGB' in obj:
+                # a gradient paints in its own colour space, with no rg/RG
+                # in the page's contents (bug hunt 47.3)
+                ops += 1
     return ops, imgs
 
 
@@ -7870,6 +7904,10 @@ def press_check(path, colour=False):
                 rgb_imgs += 1
             elif '/Image' in obj and '/DeviceCMYK' in obj:
                 cmyk_imgs += 1
+            elif '/ShadingType' in obj and '/DeviceRGB' in obj and not colour:
+                # a gradient paints in its own colour space, with no rg/RG in
+                # the page's contents: it passed as K-only (bug hunt 47.3)
+                rgb_ops += 1
             if '/SMask' in obj or '/ExtGState' in obj:
                 transparency = True
     trimbox = not no_trim and not bad_box
@@ -8056,11 +8094,16 @@ def _upright_cached(path):
     return _UPRIGHT_CACHE[key]
 
 
-def paint_background(canv, bg, x, y, pw, ph):
+def paint_background(canv, bg, x, y, pw, ph, cover=None):
     """A style's page background (`page_background`) over the rectangle
     (x, y, pw, ph): its colour, then its picture at its opacity, scaled to
     cover it (the page edge crops the overflow). The ebook's page art
     paints it too, so a page reads the same there as in print.
+
+    `cover` (x, y, w, h), when given, is the rectangle the picture is scaled
+    to cover and centred on instead: the trim with its bleed all round. A page
+    with bleed on its outer edge only centred the picture off the trim, and
+    the ebook (bleed both sides) cropped it 1/16" differently (bug hunt 47.7).
 
     Clipped to the rectangle: a spread's two pages are painted on one sheet,
     and the right page's picture spilled across the fold onto the left."""
@@ -8077,21 +8120,20 @@ def paint_background(canv, bg, x, y, pw, ph):
             # on its side and a PNG's clear pixels painted over the page
             # colour (bug hunt 35.5)
             ir, iw, ih = _upright_cached(bg['path'])
-            s = max(pw / iw, ph / ih)
+            cx, cy, cw, ch = cover or (x, y, pw, ph)
+            s = max(cw / iw, ch / ih)
             w, h = iw * s, ih * s
             canv.setFillAlpha(bg['opacity'])
             # drawn once into a form the pages share: ReportLab hashes every
             # pixel of a reader to find its image again, which on a long book
             # was a full-size picture hashed per page (bug hunt 37.7)
             form = 'tsbg%x_%d_%d' % (abs(hash((bg['path'], id(ir)))),
-                                     round(pw * 100), round(ph * 100))
+                                     round(w * 100), round(h * 100))
             if not canv.hasForm(form):
-                canv.beginForm(form, (pw - w) / 2, (ph - h) / 2,
-                               (pw + w) / 2, (ph + h) / 2)
-                canv.drawImage(ir, (pw - w) / 2, (ph - h) / 2,
-                               width=w, height=h, mask='auto')
+                canv.beginForm(form, 0, 0, w, h)
+                canv.drawImage(ir, 0, 0, width=w, height=h, mask='auto')
                 canv.endForm()
-            canv.translate(x, y)
+            canv.translate(cx + (cw - w) / 2, cy + (ch - h) / 2)
             canv.doForm(form)
         except Exception:
             pass        # an unreadable picture: the page colour alone
@@ -8807,7 +8849,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         # design for, and, in a print book without bleed, the ones placed
         # (each printed to the trim, so a cut that wanders shows white)
         'pages_missing':  pages_missing(manuscript, meta),
-        'pages_incomplete': pages_incomplete(manuscript, meta),
+        'pages_incomplete': pages_incomplete(manuscript, meta, preset.get('trim')),
         'pages_bleed_wanted': [] if (bleed_on or screen) else
                               pages_to_edge(manuscript, meta, preset),
         # a picture book (#75b-2): its own page-count check, and the spreads
@@ -8843,11 +8885,12 @@ def pages_to_edge(ms, meta, preset):
     return out
 
 
-def pages_incomplete(ms, meta):
+def pages_incomplete(ms, meta, trim=None):
     """[(design name, what, [names])] for each page design the book places that
     prints without part of itself: a text box whose font has left the library
     is skipped, a picture whose file has gone likewise. The design was there,
-    so the page passed - and printed without its text."""
+    so the page passed - and printed without its text. With the book's `trim`
+    ({'w', 'h'}), text that runs off the page is named too (bug hunt 47.4)."""
     import wrap_design
     out, seen = [], set()
     for name in page_blocks(ms):
@@ -8857,6 +8900,15 @@ def pages_incomplete(ms, meta):
         seen.add(name)
         for what, names in wrap_design.missing(d):
             out.append((name, what, names))
+        if trim:
+            try:
+                g = wrap_design.design_geometry(d, float(trim['w']), float(trim['h']))
+                off = wrap_design.text_off_page(d, g)
+            except Exception:
+                off = []
+            if off:
+                out.append((name, 'Text runs off the page, where it is cut - make it '
+                                  'smaller or shorter in the page designer', off))
     return out
 
 

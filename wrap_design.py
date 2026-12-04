@@ -877,6 +877,22 @@ def _vscale(el, bw, bh):
     return (bw / (vw * inch) if vw > 0 else 1.0), (bh / (vh * inch) if vh > 0 else 1.0)
 
 
+def _canvas_colours(c, colours):
+    """A gradient's colours as the canvas would set them: a shading bypasses
+    the canvas's colour hook, so a red-to-blue gradient stayed DeviceRGB in a
+    black-and-white press build and passed its checks (bug hunt 47.3). Two
+    that come out in different colour spaces (a colour interior turns only the
+    neutral one into K) are kept as they were set."""
+    enforce = getattr(c, '_enforceColorSpace', None)
+    if enforce is None:
+        return colours
+    from reportlab.lib.colors import CMYKColor
+    out = [enforce(x) for x in colours]
+    if len({isinstance(x, CMYKColor) for x in out}) > 1:
+        return colours
+    return out
+
+
 def draw_vector(c, el, X, Ytop, bw, bh):
     """A `vector` element: shapes a template drew, kept as its own paths.
 
@@ -935,7 +951,8 @@ def draw_vector(c, el, X, Ytop, bw, bh):
                 c.clipPath(p, stroke=0, fill=0)
                 c.setFillAlpha(op_a * float(st.get('fa', 1.0)))
                 c.linearGradient(x0, P(0, op[7])[1], x0, P(0, op[8])[1],
-                                 [HexColor(op[5]), HexColor(op[6])], extend=True)
+                                 _canvas_colours(c, [HexColor(op[5]), HexColor(op[6])]),
+                                 extend=True)
         except (TypeError, ValueError, IndexError, KeyError):
             pass                         # a malformed op is skipped, not the wrap
         finally:
@@ -1012,6 +1029,28 @@ def missing(design):
     if pictures:
         out.append(('Pictures left off the cover - the file is gone or can’t be read',
                     sorted(pictures)))
+    return out
+
+
+def text_off_page(design, g):
+    """The text boxes of a page design that run past its trim: a long title
+    in a fixed-size box wraps on down through what is under it and off the
+    page, where print and the ebook cut it (bug hunt 47.4)."""
+    out = []
+    x0, y0 = g['edge'], g['edge']
+    x1 = g['wrap_w'] - g['edge']
+    y1 = g['wrap_h'] - g['edge']
+    eps = 0.01
+    for el in design.get('elements', []):
+        if (not isinstance(el, dict) or el.get('hidden') or el.get('type') != 'text'
+                or not (el.get('text') or '').strip()):
+            continue
+        try:
+            bx, by, bw, bh = text_bbox(g, el)
+        except Exception:
+            continue
+        if bx < x0 - eps or by < y0 - eps or bx + bw > x1 + eps or by + bh > y1 + eps:
+            out.append(label_text(el))
     return out
 
 

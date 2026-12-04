@@ -265,13 +265,16 @@ try:
     book('e', '~~~ page src="one"\n~~~\n', [design('one', text('t', 1, 'One'))], preset='with-art')
     d = c.get('/project/e/plan/data').get_json()
     check('with chapter-opening art the pages are not numbered', not d['numbered'] and d['pages'] is None, d)
+    # (a style that numbers chapters prints "Chapter 1" before an untitled
+    # first chapter's page, so these use one that doesn't - bug hunt 47.5)
     book('f', '~~~ page src="one"\n~~~\n', [design('one', text('t', 1, 'One'))],
-         acknowledgments='Thanks to the tide.')
+         acknowledgments='Thanks to the tide.', preset='picture-book')
     d = c.get('/project/f/plan/data').get_json()
     check('with back matter the designs keep their numbers', d['numbered']
           and any(s.get('pages') == [1] for s in d['slots']), d['slots'])
     check('but the total is not claimed', d['pages'] is None, d['pages'])
-    book('g', '~~~ page src="one"\n~~~\n', [design('one', text('t', 1, 'One'))])
+    book('g', '~~~ page src="one"\n~~~\n', [design('one', text('t', 1, 'One'))],
+         preset='picture-book')
     d = c.get('/project/g/plan/data').get_json()
     check('a plain book is still counted', d['numbered'] and d['pages'] == 1, d['pages'])
 

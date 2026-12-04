@@ -965,6 +965,7 @@ def parse_markdown(raw, smartquotes=True):
     # part tracking
     current_part = None
     part_number  = 0
+    part_tail    = False      # a part marker ended a chapter (47.2)
 
     # endnote-definition state (`[^label]: …`, continued on following lines)
     note_label     = None
@@ -1080,10 +1081,13 @@ def parse_markdown(raw, smartquotes=True):
         in_block = False
 
     def new_chapter(title, byline=None, unnumbered=False):
-        nonlocal cur
+        nonlocal cur, part_tail
         flush_para() if cur else None
         cur = {'title': title, 'byline': byline, 'part': current_part, 'blocks': [],
                'note_defs': {}}
+        if part_tail and title is None and not byline:
+            unnumbered = True           # a part's text before its first heading
+        part_tail = False
         if unnumbered:
             cur['unnumbered'] = True
         chapters.append(cur)
@@ -1139,6 +1143,16 @@ def parse_markdown(raw, smartquotes=True):
                 part_number += 1
                 part_title = m_part.group(1).strip() or None
                 current_part = {'title': part_title, 'number': part_number}
+                # the chapter before the marker ends here: what follows is in
+                # the part. Carried on in that chapter, a part with no heading
+                # after it (a picture book's pages, a page moved above the
+                # marker in Page Plan) lost its divider (bug hunt 47.2). Text
+                # with no heading of its own opens an untitled, unnumbered
+                # chapter: the part's own pages, with no "Chapter N" made up
+                if cur is not None:
+                    flush_note()
+                    cur = None
+                    part_tail = True
                 continue
 
         # ~~~ fence — toggle doc-block mode; optional type + attrs on opening line
