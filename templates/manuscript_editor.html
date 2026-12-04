@@ -501,7 +501,7 @@
             chap++; scene = 1;
             html += '<a class="ol-ch" data-off="' + offset + '">' +
                     esc(mCh[1].trim() || ('Chapter ' + chap)) + '</a>';
-          } else if (SCENE_RE.test(ln)){
+          } else if (!fence && SCENE_RE.test(ln)){   // a stat block's `---` is its own (44.13)
             scene++;
             var snip = sceneSnippet(lines, i);
             html += '<a class="ol-scene" data-off="' + offset + '">◇ ' +
@@ -928,7 +928,10 @@
       window.addEventListener('pagehide', function(){
         if (leaving) return;
         catchUpRich();
-        if (ta.value !== savedText) sendBeacon();
+        // only for an edit: Rich's own tidying of the text (a blank line it
+        // drops between list items) is no edit, and saving it replaced a
+        // Word-backed book's source with Markdown (bug hunt 44.1)
+        if ((dirty || saving) && ta.value !== savedText) sendBeacon();
       });
 
       // page preview
@@ -1247,6 +1250,13 @@
           neu.textContent = bare.textContent.replace(/\s+/g, ' ').trim();
         }
         if (!neu.textContent && !neu.querySelector('sup')) { neu.innerHTML = ''; neu.appendChild(document.createElement('br')); }
+        if (type === 'chapter' && el.dataset.block === 'chapter'){
+          // a chapter stays itself: its byline, tagline and `#*` ride on the
+          // element, and the new heading dropped them (bug hunt 44.5)
+          ['byline', 'tagline', 'unnumbered'].forEach(function(k){
+            if (el.dataset[k]) neu.dataset[k] = el.dataset[k];
+          });
+        }
         el.replaceWith(neu); placeCaret(neu); syncFromRich();
       }
       var RICH_ACTS = {

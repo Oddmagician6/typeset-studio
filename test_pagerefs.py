@@ -303,12 +303,17 @@ def test_app():
     for name in ('doc_model.js', 'wysiwyg.js'):
         js = open(os.path.join(REPO, 'static', name), encoding='utf-8').read()
         check(f'{name} knows both runs', 'anchor' in js and 'pageref' in js)
-    # JS spells Python's Unicode \w as \p{L}\p{N}_ (its own \w is ASCII only)
+    # A name's letters: Python's manuscript.NAME (\w, -, the combining marks)
+    # is JS's [\p{L}\p{M}\p{N}_\-], and NAME_START (any letter or digit) is
+    # [\p{L}\p{N}] (bug hunt 43.1 / 43.9). Each side's spelling becomes a token.
     js = open(os.path.join(REPO, 'static', 'doc_model.js'), encoding='utf-8').read() \
-        .replace('\\p{L}\\p{N}_', '\\w')
+        .replace('[\\p{L}\\p{M}\\p{N}_\\-]', '<NAME>').replace('[\\p{L}\\p{N}]', '<START>')
+
+    def py(rx):
+        return rx.pattern.replace(manuscript.NAME, '<NAME>').replace(manuscript.NAME_START, '<START>')
     check('the JS grammar mirrors manuscript.py',
-          manuscript.ANCHOR_RE.pattern.replace('\\-', '-') in js.replace('\\/', '/').replace('\\-', '-')
-          and manuscript.PAGE_RE.pattern.replace('\\-', '-') in js.replace('\\-', '-'))
+          py(manuscript.ANCHOR_RE) in js and py(manuscript.PAGE_RE) in js,
+          (py(manuscript.ANCHOR_RE), py(manuscript.PAGE_RE)))
 
 
 def main():

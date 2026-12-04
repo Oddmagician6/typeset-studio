@@ -231,6 +231,25 @@ EXPECT = {
     'bh38-paste-row': '# One\n\n~~~ table\nRegion | Count\nSouth | 4\nNorth | 12\n~~~\n',
     'bh38-list-markers': 'num li 4 / num li 4 / bullet -',
     'bh39-pageref-in-link': '# One\n\n[compare {page: appendix} here](#map) and [the {#vault} door](#map) now\n',
+    'bh41-paste-cell-paras': '# One\n\n~~~ table\nRegion | Count\nSouth | 4\nNorth | 12 est.\n~~~\n',
+    'bh43-accented-names': 'note=café anchor=étape link:#étape=c page=étape',
+    # bug hunt round 10, section 44
+    'bh44-pagehide-unedited': 0,
+    'bh44-model': ['# One\n\nCite[^n].\n\n[^n]: Note body.\n\n\\# Body line.\n',
+                   '# One\n\nTerm{index: Draft \\] copy} and [the {index: a \\] b} map](#m).\n',
+                   '# One\n\nA \ue004 glyph[^n].\n\n[^n]: x\n',
+                   '# Tools: A\\\\|B | Ada Vale\n\nText.\n',
+                   '# One\n\n*first\u2028second*\n',
+                   '~~~ poem title="Lines width\\="wide"" width="narrow"\nA\n~~~\n',
+                   '{"title":"Lines width=\\"wide\\"","width":"narrow"}'],
+    'bh44-statblock-link': '# One\n\n~~~ statblock\n# Imp\nLanguages: [Aquan \\]](https://example.test/aquan)\n~~~\n',
+    'bh44-paste-poem-mid': '# One\n\nBefore\n\n~~~ poem\nA verse\n~~~\n\nafter.\n',
+    'bh44-copy-table': '# One\n\n~~~ table header="2" caption="Tide schedule"\nA | B\nC | D\nE | F\n~~~\n\nProse.x\n\n'
+                       '~~~ table header="2" caption="Tide schedule"\nA | B\nC | D\nE | F\n~~~\n',
+    'bh44-chapter-keeps-byline': '# Salt Road | Ada Vale\n#> A winter crossing.\n\nText.\n',
+    'bh44-paste-rows': '# One\n\n~~~ table\nRegion | Count\nSouth | 4\nNorth | 12\nWest | 15\n~~~\n',
+    'bh44-copy-pageref-link': '# One\n\n[compare {page: vault} here](#map)\n\nOther.[compare {page: vault} here](#map)\n',
+    'bh44-outline-statblock-rule': 'Two',
     'bh33-span-sentinel': json.dumps('# One\n\na 0 b *c 0* **d**\n', ensure_ascii=False),
 }
 

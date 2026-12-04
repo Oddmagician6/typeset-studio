@@ -13,6 +13,9 @@ import html
 import difflib
 import collections
 import threading
+import unicodedata
+
+from manuscript import MARKS as _MS_MARKS
 
 # ---------------------------------------------------------------------------
 # Shared utilities
@@ -90,7 +93,19 @@ _STOPWORDS = {
     'your',
 }
 
-_CAP_WORD_RE  = re.compile(r'\b([A-Z][a-z]{2,})\b')
+# a word: letters of any script with their combining marks. A name opens with
+# a capital and has no other: `[A-Z][a-z]` took no accented, Greek or Cyrillic
+# letter, so `Éléonore` / `Éléonre` were never compared (bug hunt 43.13)
+_WORD_RE = re.compile(r'(?:[^\W\d_]|[' + _MS_MARKS + r'])+')
+
+
+def _cap_words(text):
+    for m in _WORD_RE.finditer(text):
+        w = unicodedata.normalize('NFC', m.group())
+        letters = [c for c in w if c.isalpha()]
+        if (len(letters) >= 3 and letters[0].isupper()
+                and all(c.islower() for c in letters[1:])):
+            yield w
 # a sentence ends at . ! or ? - or just after a closing quote or bracket
 # that follows one, so quoted dialogue is a sentence of its own
 _SENT_SPLIT   = re.compile(r'(?<=[.!?])\s+|(?<=[.!?][”’"\'\)\]])\s+')
@@ -150,7 +165,7 @@ def _check_name_variants(parsed: dict) -> list:
     for ch_idx, ch in enumerate(parsed['chapters']):
         loc = None                  # worked out when a name needs it
         for para in _chapter_paras(ch):
-            for word in _CAP_WORD_RE.findall(para):
+            for word in _cap_words(para):
                 if word.lower() in _STOPWORDS:
                     continue
                 token_count[word] += 1

@@ -53,6 +53,16 @@ f.onload = function () {
   function run(name, fn) {
     try { S[name] = fn(); } catch (e) { S[name] = 'ERROR ' + e; }
   }
+  // first, while nothing has been typed: closing the tab with only Rich's
+  // tidying of the text (a blank line between list items) sends no save (44.1)
+  run('bh44-pagehide-unedited', function () {
+    var sent = 0, real = w.navigator.sendBeacon;
+    w.navigator.sendBeacon = function () { sent++; return true; };
+    loadMd('# One\n\n~~~ list\nA\n\nB\n~~~\n');
+    w.dispatchEvent(new w.Event('pagehide'));
+    w.navigator.sendBeacon = real;
+    return sent;
+  });
   run('enter-after-subhead', function () {
     loadMd('# One\n\n## Sub\n\nPara.\n'); caret(q('.wb-subhead'), true); enter(); type('New text');
     return getMd();
@@ -494,6 +504,98 @@ f.onload = function () {
     // a page reference (or a link target) inside a link keeps it whole
     loadMd('# One\n\n[compare {page: appendix} here](#map) and [the {#vault} door](#map)\n');
     caret(q('.wb-para'), true); type(' now'); return getMd();
+  });
+  // ---- bug hunt round 10, section 41: regressions from 1.16.4
+  run('bh41-paste-cell-paras', function () {
+    // a pasted row whose cells hold paragraphs stays one row
+    loadMd('# One\n\n~~~ table\nRegion | Count\nSouth | 4\n~~~\n');
+    var row = rich.querySelectorAll('.wb-doc[data-btype="table"] .wb-doc-para')[1];
+    caret(row, true); enter();
+    paste('<table><tr><td><p>North</p></td><td><p>12</p><p>est.</p></td></tr></table>', 'North\t12 est.');
+    return getMd();
+  });
+  run('bh43-accented-names', function () {
+    // a decomposed accent in a note label, and an accented first letter on an
+    // anchor, a link target and a page reference, are read as the engine reads them
+    var md = 'a[^café] b{#étape} [c](#étape) {page: étape}\n';
+    var runs = w.DocModel.fromMarkdown(md)[0].runs;
+    return runs.filter(function (r) { return r.note || r.anchor || r.pageref || r.link; })
+               .map(function (r) {
+                 return (r.note ? 'note' : r.anchor ? 'anchor' : r.pageref ? 'page' : 'link:' + r.link)
+                        + '=' + r.text.normalize('NFC');
+               }).join(' ');
+  });
+  // ---- bug hunt round 10, section 44: doc model and Rich since section 6
+  run('bh44-model', function () {
+    // body line after a note, `\]` in an index term, a literal U+E004, a
+    // literal `\|` in a title, emphasis across U+2028, `word="` in a title
+    var M = w.DocModel, rt = function (s) { return M.toMarkdown(M.fromMarkdown(s)); };
+    return [rt('# One\n\nCite[^n].\n\n[^n]: Note body.\n\\# Body line.\n'),
+            rt('# One\n\nTerm{index: Draft \\] copy} and [the {index: a \\] b} map](#m).\n'),
+            rt('# One\n\nA  glyph[^n].\n\n[^n]: x\n'),
+            rt('# Tools: A\\\\|B | Ada Vale\n\nText.\n'),
+            rt('# One\n\n_first second_\n')].concat((function () {
+      var md = M.toMarkdown([{ type: 'docblock', block_type: 'poem',
+        attrs: { title: 'Lines width="wide"', width: 'narrow' },
+        children: [{ type: 'stanza', lines: [{ runs: [{ text: 'A', bold: false, italic: false, link: '' }] }] }] }]);
+      return [md, JSON.stringify(M.fromMarkdown(md)[0].attrs)];
+    })());
+  });
+  run('bh44-statblock-link', function () {
+    // a link label with `]` in a stat block is escaped
+    var b = w.DocModel.fromMarkdown('# One\n\n~~~ statblock\n# Imp\nLanguages: Aquan\n~~~\n');
+    var sb = b.filter(function (x) { return x.type === 'docblock'; })[0];
+    sb.children[1].runs = [{ text: 'Languages: ', bold: false, italic: false, link: '' },
+      { text: 'Aquan ]', bold: false, italic: false, link: 'https://example.test/aquan' }];
+    return w.DocModel.toMarkdown(b);
+  });
+  run('bh44-paste-poem-mid', function () {
+    // a fenced poem pasted mid-paragraph keeps the words after the caret
+    loadMd('# One\n\nBefore after.\n');
+    var t = q('.wb-para').firstChild, r = d.createRange();
+    r.setStart(t, 7); r.collapse(true); sel().removeAllRanges(); sel().addRange(r);
+    paste('', '~~~ poem\nA verse\n~~~\n');
+    return getMd();
+  });
+  run('bh44-copy-table', function () {
+    // a table copied from Rich pastes back as a table, attributes and all
+    loadMd('# One\n\n~~~ table header="2" caption="Tide schedule"\nA | B\nC | D\nE | F\n~~~\n\nProse.\n');
+    var html = q('.wb-doc').outerHTML;
+    caret(rich.querySelectorAll(':scope > .wb-para')[0], true);
+    paste('<p>x</p>' + html, 'x');
+    return getMd();
+  });
+  run('bh44-chapter-keeps-byline', function () {
+    loadMd('# Salt Road | Ada Vale\n#> A winter crossing.\n\nText.\n');
+    caret(q('.wb-chapter'), true); act('chapter');
+    return getMd();
+  });
+  run('bh44-paste-rows', function () {
+    // plain-text lines pasted into a table row are rows each
+    loadMd('# One\n\n~~~ table\nRegion | Count\nSouth | 4\n~~~\n');
+    var row = rich.querySelectorAll('.wb-doc[data-btype="table"] .wb-doc-para')[1];
+    caret(row, true); enter();
+    paste('', 'North | 12\nWest | 15');
+    return getMd();
+  });
+  run('bh44-copy-pageref-link', function () {
+    loadMd('# One\n\n[compare {page: vault} here](#map)\n\nOther.\n');
+    var html = q('.wb-para').innerHTML;
+    caret(rich.querySelectorAll(':scope > .wb-para')[1], true);
+    paste(html, 'compare 1 here');
+    return getMd();
+  });
+  run('bh44-outline-statblock-rule', function () {
+    // the outline's entries and the Rich jump targets line up
+    loadMd('# One\n\n~~~ statblock\n# Imp\n---\nAC 12\n~~~\n\n# Two\n\nx\n\n# Three\n\ny\n');
+    getMd();                                   // leaving Rich rebuilds the outline
+    var links = d.querySelectorAll('#outline a');
+    var two = Array.prototype.filter.call(links, function (a) { return a.textContent === 'Two'; })[0];
+    if (!two) return 'no entry: ' + d.getElementById('outline').textContent;
+    two.click();
+    var s = sel(), n = s.rangeCount ? s.getRangeAt(0).startContainer : null;
+    while (n && !(n.classList && n.classList.contains('wb'))) n = n.parentNode;
+    return n ? n.textContent : 'none';
   });
   run('bh33-span-sentinel', function () {
     // the emphasis parser's own sentinel, typed as text, stays text

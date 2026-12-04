@@ -8,6 +8,7 @@ import bisect
 import html
 import io
 import os
+import math
 import re
 import threading
 import uuid
@@ -37,6 +38,8 @@ from manuscript import (book_anchors as _ms_book_anchors, LINK_RE as _LINK_RE,
                         CELL_SEP as _MS_CELL,
                         NOTE_REF_RE as _MS_NOTE_REF_RE,
                         _NOTEREF_SUP_RE as _MS_NOTEREF_SUP_RE,
+                        NAME as _MS_NAME,
+                        upper_for as _ms_upper_for,
                         _inline as _ms_inline)
 
 
@@ -47,7 +50,7 @@ def _num_label(fmt, n):
     return re.sub(r'\{[nN]\}', str(n), fmt or '')
 
 
-_NOTE_MARK_RE = re.compile(r'<note n="(\d+)" id="[\w\-]+"/>')
+_NOTE_MARK_RE = re.compile(r'<note n="(\d+)" id="' + _MS_NAME + r'+"/>')
 _NOTEREF_HTML_RE = re.compile(r'<sup class="noteref"[^>]*>.*?</sup>')
 
 
@@ -60,7 +63,7 @@ def _telegram_html(markup):
     36.8). The other anchors and index targets stay as empty spans before its
     words: dropped with the rest of the markup, every link to them dangled."""
     def caps(t):
-        return html.escape(_plain_markup(t).upper(), quote=False)
+        return html.escape(_up(_plain_markup(t)), quote=False)
     out, pos = [], 0
     for m in _NOTEREF_HTML_RE.finditer(markup):
         out.append(caps(markup[pos:m.start()]))
@@ -300,10 +303,33 @@ def _matter_pagerefs(markup):
     the target's name, or "??". Stripped before, a foreword's "See page
     {page: map}" read "See page ." (bug hunt 39.6)."""
     labels = getattr(_BUILD, 'ref_labels', None) or {}
-    return _MS_PAGEREF_TAG_RE.sub(
-        lambda m: (f'<a href="#{m.group(1)}">'
-                   f'{html.escape(labels[m.group(1)], quote=False)}</a>'
-                   if m.group(1) in labels else '??'), markup)
+    opens = [a.start() for a in re.finditer(r'<a[\s>]', markup)]
+    closes = [a.start() for a in re.finditer('</a>', markup)]
+
+    def ref(m):
+        name = m.group(1)
+        if name not in labels:
+            return '??'
+        label = html.escape(labels[name], quote=False)
+        # inside a link already: its words only, as in a chapter (bug hunt 41.11)
+        if bisect.bisect_left(opens, m.start()) > bisect.bisect_left(closes, m.start()):
+            return label
+        return f'<a href="#{name}">{label}</a>'
+    return _MS_PAGEREF_TAG_RE.sub(ref, markup)
+
+
+def matter_pageref_misses(ms, meta, preset):
+    """The `{page: name}`s on the Book settings pages that name nothing in the
+    book: they print "??", and the EPUB preflight only had the chapters'
+    (bug hunt 41.12)."""
+    names = []
+    for sec in _matter.present(meta or {}):
+        markup = _ms_inline(meta[sec['key']], False)
+        names += [n for n in _MS_PAGEREF_TAG_RE.findall(markup) if n not in names]
+    if not names:
+        return []
+    _, hrefs = _apply_page_refs((ms or {}).get('chapters') or [], meta, preset or {})
+    return [n for n in names if n not in hrefs]
 
 
 # The book's language (23.5): every book said it was English, so a French one
@@ -324,17 +350,48 @@ _LANG_RE = re.compile(r"""^(?:
     (?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*                   # extensions
     (?:-x(?:-[a-z0-9]{1,8})+)?                             # private use
   | x(?:-[a-z0-9]{1,8})+                                   # private use alone
-)$""", re.I | re.X)
+)$""", re.I | re.X | re.A)
+# re.A: case-blind matching alone let `[a-z]` take a dotted capital İ or the
+# Kelvin sign K, so `fr-İT` passed (bug hunt 43.11)
+
+# the irregular grandfathered tags, which fit no part of the grammar above but
+# are valid whole (RFC 5646 section 2.2.8)
+_LANG_IRREGULAR = frozenset((
+    'en-gb-oed', 'i-ami', 'i-bnn', 'i-default', 'i-enochian', 'i-hak', 'i-klingon',
+    'i-lux', 'i-mingo', 'i-navajo', 'i-pwn', 'i-tao', 'i-tay', 'i-tsu',
+    'sgn-be-fr', 'sgn-be-nl', 'sgn-ch-de'))
+
+
+def lang_tag_ok(v):
+    """`v` is a well-formed language tag: the grammar, each extension's
+    singleton used once (`-u-…-u-…` is refused by RFC 5646 section 2.2.6),
+    or one of the irregular grandfathered tags."""
+    if v.lower() in _LANG_IRREGULAR:
+        return True
+    if not _LANG_RE.match(v):
+        return False
+    seen = set()
+    for sub in v.lower().split('-x-')[0].split('-')[1:]:
+        if len(sub) == 1:
+            if sub in seen:
+                return False
+            seen.add(sub)
+    return True
 
 
 def book_lang(meta):
     """The language tag a book's files carry: its `language` setting, or `en`."""
     v = str((meta or {}).get('language') or '').strip().replace('_', '-')
-    return v if _LANG_RE.match(v) else 'en'
+    return v if lang_tag_ok(v) else 'en'
 
 
 def _lang():
     return getattr(_BUILD, 'lang', 'en')
+
+
+def _up(text):
+    """`text` in capitals as the book's language writes them (bug hunt 43.3)."""
+    return _ms_upper_for(text, _lang())
 
 
 # In-book links (`[see](#the-salt-road)`) carry a bare fragment, which in a
@@ -803,7 +860,8 @@ def _part_xhtml(part_num, title, preset):
     if title:
         body += f'  <h1 class="part-title">{_text_to_html(title)}</h1>\n'
     body += '</div>\n'
-    return _xhtml(title or f'Part {part_num}', body)
+    # the page's title as its number reads: `Teil 1`, not `Part 1` (43.10)
+    return _xhtml(title or _num_label(num_fmt, part_num) or f'Part {part_num}', body)
 
 
 def _cover_xhtml(img_filename, title=''):
@@ -893,7 +951,10 @@ def _figure_html(caption_paras, attrs, figures, fig=None):
     # the block's own width and alignment, else the style's, as the PDF has
     # them: the EPUB read the block alone, and a figure the style set at 30%
     # on the right filled the measure, centred (bug hunt 40.11)
-    width = str(attrs.get('width', '') or fig.get('width', '') or '').strip()
+    full = str(attrs.get('full', '')).strip().lower() in ('1', 'yes', 'true', 'page', 'bleed')
+    # (the style's width is an inline figure's: a full-page plate is page-sized
+    # in the PDF, and the default shrank it to a strip - bug hunt 41.10)
+    width = str(attrs.get('width', '') or ('' if full else fig.get('width', '')) or '').strip()
     align = str(attrs.get('align', '') or fig.get('align', '') or '').strip().lower()
     style = ''
     if width:
@@ -902,8 +963,7 @@ def _figure_html(caption_paras, attrs, figures, fig=None):
         except (TypeError, ValueError):
             style = ''
     # a page of its own, inside the margins or to the edge (a reader has no bleed)
-    cls = 'figure figure-full' if str(attrs.get('full', '')).strip().lower() \
-        in ('1', 'yes', 'true', 'page', 'bleed') else 'figure'
+    cls = 'figure figure-full' if full else 'figure'
     if style and cls == 'figure figure-full':
         # a page of its own: its width is a limit, not a size. A fixed width
         # with the 92vh height cap squashed a tall portrait (bug hunt 35.12)
@@ -981,9 +1041,11 @@ def _table_shares(raw, cols):
         shares = [max(0.0, float(v)) for v in re.split(r'[,\s]+', raw) if v]
     except ValueError:
         return None
-    if not shares or sum(shares) <= 0:
+    if not shares or not all(math.isfinite(v) for v in shares):
         return None
     shares = (shares + [shares[-1]] * cols)[:cols]
+    if sum(shares) <= 0:                     # e.g. "0,0,1" on two columns
+        return None
     return [s / sum(shares) for s in shares]
 
 
@@ -1313,9 +1375,9 @@ def _chapter_xhtml(idx, chapter, preset, figures=None, number=None, art_href='',
             elif btype == 'telegram':
                 lines.append('    <header>TELEGRAM</header>')
                 if attrs.get('to'):
-                    lines.append(f'    <p class="no-indent">To: {_text_to_html(attrs["to"].upper())}</p>')
+                    lines.append(f'    <p class="no-indent">To: {_text_to_html(_up(attrs["to"]))}</p>')
             elif btype == 'newspaper':
-                hl = _text_to_html(attrs.get('headline', '').upper())
+                hl = _text_to_html(_up(attrs.get('headline', '')))
                 src = _text_to_html(attrs.get('source', ''))
                 date = _text_to_html(attrs.get('date', ''))
                 byline_parts = [p for p in (src, date) if p]
@@ -1326,7 +1388,7 @@ def _chapter_xhtml(idx, chapter, preset, figures=None, number=None, art_href='',
             elif btype == 'redacted':
                 classification = attrs.get('classification', '')
                 if classification:
-                    lines.append(f'    <header>{_text_to_html(classification.upper())}</header>')
+                    lines.append(f'    <header>{_text_to_html(_up(classification))}</header>')
             elif btype == 'poem':
                 ptitle = attrs.get('title', '')
                 if ptitle:
@@ -1841,7 +1903,7 @@ def _nav_li(href, label, kids=()):
     return out + '</li>'
 
 
-def _landmarks(chapters, has_cover, meta, has_notes, has_index):
+def _landmarks(chapters, has_cover, meta, has_notes, has_index, notes_heading='Notes'):
     """The landmarks list (23.13): where a reading system finds the cover, the
     contents, the start of the story, the notes and the index by their role,
     for its "go to beginning" and the like. Hidden: the contents show them."""
@@ -1858,7 +1920,8 @@ def _landmarks(chapters, has_cover, meta, has_notes, has_index):
         marks.append(('bodymatter', f'part{part["number"]:03d}.xhtml' if part
                       else 'chapter001.xhtml', 'Start of content'))
     if has_notes:
-        marks.append(('endnotes', 'endnotes.xhtml', 'Notes'))
+        # named as the Notes page and its contents entry are (43.10)
+        marks.append(('endnotes', 'endnotes.xhtml', html.escape(notes_heading or 'Notes')))
     if has_index:
         marks.append(('index', 'bookindex.xhtml', 'Index'))
     return ('<nav epub:type="landmarks" id="landmarks" hidden="hidden">\n'
@@ -1928,7 +1991,8 @@ def _nav_xhtml(chapters, has_cover, has_front, preset, meta=None, has_notes=Fals
         + (('<nav epub:type="page-list" hidden="hidden">\n  <h2>Pages</h2>\n  <ol>\n'
             + ''.join(f'    <li><a href="{h}">{n}</a></li>\n' for n, h in pages)
             + '  </ol>\n</nav>\n') if pages else '')
-        + _landmarks(chapters, has_cover, meta, has_notes, has_index)
+        + _landmarks(chapters, has_cover, meta, has_notes, has_index,
+                     preset.get('endnotes', {}).get('heading', 'Notes'))
     )
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'

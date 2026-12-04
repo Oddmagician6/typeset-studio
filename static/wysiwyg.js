@@ -360,7 +360,7 @@
   // Only what the engine reads as a link is kept as one — mirrors
   // manuscript.LINK_TARGET. Anything else (a pasted "/relative" or "javascript:")
   // would be written as [text](target) and printed as those literal brackets.
-  var LINK_TARGET_RE = /^(?:https?:\/\/[^\s)]+|mailto:[^\s)]+|#[A-Za-z0-9][\p{L}\p{N}_\-]*)$/u;
+  var LINK_TARGET_RE = /^(?:https?:\/\/[^\s)]+|mailto:[^\s)]+|#[\p{L}\p{N}][\p{L}\p{M}\p{N}_\-]*)$/u;
 
   // Anything a writing-aid extension (Grammarly, LanguageTool, ProWritingAid)
   // draws into the editor. They render their underlines and cards by injecting
@@ -448,7 +448,7 @@
   // a note is added in rich mode. Only the text just typed is looked at, so a
   // literal "[^label]" already on the page (a `\[^label]` in the Markdown) stays
   // literal. Returns true if it made one.
-  var TYPED_NOTE_RE = /\[\^([\p{L}\p{N}_\-]+)\]$/u;
+  var TYPED_NOTE_RE = /\[\^([\p{L}\p{M}\p{N}_\-]+)\]$/u;
   function noteInputRule(root) {
     var sel = root.ownerDocument.getSelection();
     if (!sel || !sel.rangeCount || !sel.isCollapsed) return false;
@@ -470,8 +470,8 @@
   // same way; and `{#name}` a link target, `{page: name}` a page reference.
   // Returns true if it made one.
   var TYPED_INDEX_RE = /\{index:[ \t]*([^{}\[\]]*[^{}\[\]\s])[ \t]*\}$/;
-  var TYPED_ANCHOR_RE = /\{#([A-Za-z0-9][\p{L}\p{N}_\-]*)\}$/u;
-  var TYPED_PAGE_RE = /\{page:[ \t]*#?([A-Za-z0-9][\p{L}\p{N}_\-]*)[ \t]*\}$/u;
+  var TYPED_ANCHOR_RE = /\{#([\p{L}\p{N}][\p{L}\p{M}\p{N}_\-]*)\}$/u;
+  var TYPED_PAGE_RE = /\{page:[ \t]*#?([\p{L}\p{N}][\p{L}\p{M}\p{N}_\-]*)[ \t]*\}$/u;
   function indexInputRule(root) {
     var sel = root.ownerDocument.getSelection();
     if (!sel || !sel.rangeCount || !sel.isCollapsed) return false;
@@ -553,6 +553,7 @@
         if (runs.length) blocks.push({ runs: runs });
         cur = [];
       };
+      var inCell = 0;               // inside a pasted table cell
       var walk = function (node, bold, italic, link, keepNbsp) {
         node.childNodes.forEach(function (child) {
           if (child.nodeType === 3) {
@@ -576,13 +577,22 @@
             return;
           }
           if (child.dataset && (child.dataset.anchor || child.dataset.pageref)) {   // likewise
+            // it keeps the link it sits in: cleared, a linked phrase holding a
+            // page reference pasted as two links (bug hunt 44.12)
             var mk = { text: child.dataset.anchor || child.dataset.pageref, bold: bold,
-                       italic: italic, link: '' };
+                       italic: italic, link: link };
             mk[child.dataset.anchor ? 'anchor' : 'pageref'] = true;
             cur.push(mk);
             return;
           }
           if (child.dataset && child.dataset.block === 'scene') { flush(); blocks.push({ scene: true }); return; }
+          // a table, list, poem or figure copied from this editor comes back
+          // whole, with its attributes: read through its head-less text, a
+          // table was a run of paragraphs (bug hunt 44.4)
+          if (child.dataset && /^(docblock|poem|figure)$/.test(child.dataset.block || '')
+              && child.classList.contains('wb')) {
+            flush(); blocks.push({ doc: readBlockEl(child), copied: true }); return;
+          }
           if (isForeignEl(child)) return;
           // a table's cells keep their columns: `|` is the row's cell break
           // (bug hunt 38.3; run together, a pasted row was one cell)
@@ -591,14 +601,23 @@
               && /^T[DH]$/.test(child.previousElementSibling.tagName))
             cur.push({ text: ' | ', bold: false, italic: false, link: '' });
           var block = PASTE_BLOCK_RE.test(child.tagName);
+          // a cell's own paragraphs stay in the cell: each started a block,
+          // so `<td><p>North</p></td>` pasted its row as three (bug hunt 41.7)
+          if (block && inCell) {
+            block = false;
+            if (child.previousElementSibling) cur.push({ text: ' ', bold: false, italic: false, link: '' });
+          }
           if (block) flush();
+          var cell = /^T[DH]$/.test(child.tagName);
           var href = link;
           if (child.tagName === 'A') {
             var h = (child.getAttribute('href') || '').trim();
             if (LINK_TARGET_RE.test(h)) href = h;
           }
+          if (cell) inCell++;
           walk(child, boldOf(child, bold), italicOf(child, italic), href,
                keepNbsp || !!(child.dataset && child.dataset.nbsp));
+          if (cell) inCell--;
           if (block) flush();
         });
       };
@@ -613,7 +632,7 @@
       text.replace(/\r\n?/g, '\n').trim().split('\n').forEach(function (ln) {
         var t = ln.replace(/\s+/g, ' ').trim();
         if (!t) { gap = true; return; }
-        if (gap && blocks.length) blocks.push({ runs: [] });
+        if (gap && blocks.length && verse !== 'lines') blocks.push({ runs: [] });
         gap = false;
         blocks.push({ runs: [{ text: t, bold: false, italic: false, link: '' }] });
       });
@@ -657,8 +676,14 @@
     var sel = root.ownerDocument.getSelection();
     if (!sel || !sel.rangeCount) return false;
     var line = lineOf(root, sel.getRangeAt(0).startContainer);
-    return !!(line && line.classList && line.classList.contains('wb-verse'));
+    if (!line || !line.classList) return false;
+    if (line.classList.contains('wb-verse')) return true;
+    // a table row or a list item: each pasted line is a row or item of its
+    // own, where run together two rows became one (bug hunt 44.6)
+    var blk = line.classList.contains('wb-doc-para') && line.closest('.wb-doc');
+    return blk && LINE_BLOCKS.indexOf(blk.dataset.btype || '') !== -1 ? 'lines' : false;
   }
+  var LINE_BLOCKS = ['list', 'center', 'centre', 'right', 'left', 'table', 'statblock'];
 
   // Insert pasted blocks at the caret. The first block joins the line the caret
   // is on, each further one becomes a new line of the same kind (a paragraph at
@@ -674,7 +699,18 @@
     var c = line.classList, top = line.parentNode === root;
     var asText = c.contains('wb-chapter') || c.contains('wb-part') || c.contains('wb-poem-title');
     if (top && !(asText || c.contains('wb-para') || c.contains('wb-subhead'))) return false;
-    if (!top) blocks = blocks.filter(function (b) { return b.runs; });  // no scene inside a block
+    if (!top) {
+      // no block inside a block, but rows copied from a Rich table (or items
+      // from a list) still paste as rows of the table the caret is in
+      var intoLines = c.contains('wb-doc-para');
+      var lines = [];
+      blocks.forEach(function (b) {
+        if (b.runs) lines.push(b);
+        else if (b.copied && intoLines && !/^(poem|figure)$/.test(b.doc.block_type || ''))
+          (b.doc.children || []).forEach(function (k) { if (k.runs) lines.push({ runs: k.runs }); });
+      });
+      blocks = lines;
+    }
     if (!blocks.length) return false;
     // a title takes the pasted words only: a paste of nothing but blocks (a
     // stat block over a selected chapter title) has none, and deleted the title
@@ -723,7 +759,10 @@
       else { el = line.cloneNode(false); appendInline(el, b.runs); }
       last.after(el); last = el;
     });
-    if (last.dataset && (last.dataset.block === 'scene' || last.dataset.block === 'docblock')) {
+    // the words after the caret go in a paragraph of their own below a block:
+    // appended to a poem or figure, which read back only their verses and
+    // caption, they were lost (bug hunt 44.2)
+    if (last.dataset && /^(scene|docblock|poem|figure)$/.test(last.dataset.block)) {
       var p = renderBlock({ type: 'para', runs: [] }); last.after(p); last = p;
     }
     if (last !== line && last.childNodes.length === 1 && last.firstChild.nodeName === 'BR')
