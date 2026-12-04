@@ -82,8 +82,9 @@
   }
 
   function escapeTitlePipes(title) {
-    // mirrors manuscript.escape_title_pipes: `Salt | Ash` -> `Salt \| Ash`
-    return title.replace(/(^|(?<= ))\|(?= |$)/g,'$1\\|');
+    // mirrors manuscript.escape_title_pipes: `Salt | Ash` -> `Salt \| Ash`;
+    // a literal `\|` gains a backslash, as reading drops one (44.11)
+    return title.replace(/\\(?=\|)/g, '\\\\').replace(/(^|(?<= ))\|(?= |$)/g,'$1\\|');
   }
 
   function splitByline(titleLine) {
@@ -100,10 +101,10 @@
   // ---- inline emphasis patterns (mirror doc_model.py; bold-italic, then bold,
   // then italic). ***both*** is one run carrying both flags.
   // underscores only at a word's edge (CommonMark; bug hunt 36.5)
-  var BOLDITAL_RE     = /\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*|(?<![\p{L}\p{N}])___(?!\s)(.+?)(?<!\s)___(?![\p{L}\p{N}])/gu;
-  var BOLD_RE         = /\*\*(.+?)\*\*/g;
-  var ITALIC_STAR_RE  = /(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)/g;
-  var ITALIC_UNDER_RE = /(?<![\p{L}\p{N}])_(?!\s)(.+?)(?<!\s)_(?![\p{L}\p{N}])/gu;
+  var BOLDITAL_RE     = /\*\*\*(?!\s)([^\n]+?)(?<!\s)\*\*\*|(?<![\p{L}\p{N}])___(?!\s)([^\n]+?)(?<!\s)___(?![\p{L}\p{N}])/gu;
+  var BOLD_RE         = /\*\*([^\n]+?)\*\*/g;
+  var ITALIC_STAR_RE  = /(?<!\*)\*(?!\s)([^\n]+?)(?<!\s)\*(?!\*)/g;
+  var ITALIC_UNDER_RE = /(?<![\p{L}\p{N}])_(?!\s)([^\n]+?)(?<!\s)_(?![\p{L}\p{N}])/gu;
 
   // ---- escape layer (private-use codepoints, same scheme as Python) --------
   var BSL = '\\';
@@ -121,7 +122,16 @@
                .split('{page:').join(BSL + '{page:');
   }
 
+  // A literal private-use character the parser itself uses is carried as PARK_LIT
+  // plus the character moved up 0x100, so it is never read as a stand-in (a
+  // literal U+E004 took a note's place, 44.10). Mirrors doc_model.py.
+  var PARK_LIT = '';
+  var RESERVED_RE = /[--]/g;
+  var LIT_RE = /([--])/g;
   function parkEscapes(text) {
+    text = text.replace(RESERVED_RE, function (c) {
+      return PARK_LIT + String.fromCharCode(c.charCodeAt(0) + 0x100);
+    });
     return text.split(BSL + BSL).join(PARK_BSL)   // \\ -> literal backslash
                .split(BSL + '*').join(PARK_STAR)  // \* -> literal *
                .split(BSL + '_').join(PARK_UNDER)  // \_ -> literal _
@@ -135,8 +145,9 @@
                .split(PARK_BRK).join('[')
                .split(PARK_BRACE).join('{')
                .split(PARK_RBRK).join(']')
-               .split(PARK_BSL).join(BSL);
+               .split(PARK_BSL).join(BSL);   // (a PARK_LIT pair: parseInline)
   }
+  function unlit(_, c) { return String.fromCharCode(c.charCodeAt(0) - 0x100); }
   function escapeAll(text) {
     return escapeMarks(text.split(BSL).join(BSL + BSL)
                .split('*').join(BSL + '*')
@@ -282,6 +293,10 @@
       pos = m.index + m[0].length;
     });
     if (pos < text.length) out = out.concat(noteRuns(text.slice(pos)));
+    out.forEach(function (r) {         // literal private-use chars back, last of all
+      r.text = r.text.replace(LIT_RE, unlit);
+      if (r.link) r.link = r.link.replace(LIT_RE, unlit);
+    });
     return coalesce(out);
   }
 
@@ -324,9 +339,11 @@
              : g.italic ? (marks.i || '*') : '';
     return mark + group.map(function (r) {
       if (r.note) return '[^' + r.text + ']';
-      // the term is written bare, but for the three characters that would end it early
+      // the term is written bare, but for the characters that would end it early
+      // (a bare `]` too: the term then failed to read as one, 44.8)
       if (r.index) return '{index: ' + r.text.split(BSL).join(BSL + BSL)
-                            .split('{').join(BSL + '{').split('[').join(BSL + '[') + '}';
+                            .split('{').join(BSL + '{').split('[').join(BSL + '[')
+                            .split(']').join(BSL + ']') + '}';
       if (r.anchor) return '{#' + r.text + '}';          // a name: nothing to escape
       if (r.pageref) return '{page: ' + r.text + '}';
       return (mark || forceEscape) ? escapeAll(r.text) : escapePlain(r.text);
@@ -335,7 +352,10 @@
 
   // A link's words with each `]` escaped: bare, it ended the label early and the
   // link printed as text (bug hunt 36.4). Mirrors doc_model._label_md.
-  function labelMd(md) { return md.split(']').join(BSL + ']'); }
+  // A `]` after an odd run of backslashes is escaped already (an index term's, 44.8).
+  function labelMd(md) {
+    return md.replace(/(^|[^\\])((?:\\\\)*)\]/g, function (_, pre, run) { return pre + run + BSL + ']'; });
+  }
 
   function emitRuns(runs, forceEscape, marks) {
     var parts = [], i = 0;
@@ -493,8 +513,14 @@
     while ((m = ATTR_RE.exec(rest)) !== null) {
       if (m[1] !== undefined) attrs[m[1]] = m[2]; else attrs[m[3]] = m[4];
     }
+    for (var k in attrs) attrs[k] = attrs[k].replace(ATTR_EQ_ESC, '$1=');
     return { blockType: blockType, attrs: attrs };
   }
+  // A value's ` word="` would read as the next attribute starting, so its `=`
+  // is written `\=` (bug hunt 44.7). Mirrors manuscript.attr_value_md.
+  var ATTR_EQ = /(\s[\p{L}\p{N}_]+)=(?=["“”])/gu;
+  var ATTR_EQ_ESC = /(\s[\p{L}\p{N}_]+)\\=(?=["“”])/gu;
+  function attrValueMd(v) { return String(v).replace(ATTR_EQ, '$1\\='); }
 
   // ---- markdown -> document model ------------------------------------------
 
@@ -576,6 +602,7 @@
         }
       }
       if (!inBlock && line.charAt(0) === BSL && isBlockLine(line.slice(1))) {
+        if (paraBuf.length && NOTE_DEF_RE.test(paraBuf[0])) flushPara();   // it ends a note (44.3)
         paraBuf.push(line.slice(1));
         continue;
       }
@@ -653,8 +680,11 @@
       // a note, index marker, anchor or page reference is written as its
       // marker: its text alone is only the label
       // a link is written [label](address) (as doc_model): its label alone lost it
-      var text = (r.bold || r.italic || isMark(r)) ? emphMd([r], false) : r.text;
-      return r.link ? '[' + text + '](' + r.link + ')' : text;
+      var marked = r.bold || r.italic || isMark(r);
+      var text = marked ? emphMd([r], false) : r.text;
+      if (!r.link) return text;
+      if (!marked) text = text.split('[').join(BSL + '[');   // (emphMd escapes its own)
+      return '[' + labelMd(text) + '](' + r.link + ')';      // a bare `]` ended it (44.9)
     }).join('');
   }
 
@@ -682,7 +712,7 @@
         var header = '~~~';
         if (b.block_type) {
           header += ' ' + b.block_type;
-          for (var k in b.attrs) if (Object.prototype.hasOwnProperty.call(b.attrs, k)) header += ' ' + k + '="' + b.attrs[k] + '"';
+          for (var k in b.attrs) if (Object.prototype.hasOwnProperty.call(b.attrs, k)) header += ' ' + k + '="' + attrValueMd(b.attrs[k]) + '"';
         }
         out.push(header);
         var kids = b.children || [];

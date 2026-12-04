@@ -100,7 +100,18 @@ def _escape_marks(text):
                 .replace('{page:', _BSL + '{page:'))
 
 
+# A literal private-use character the parser itself uses (a glyph a font maps
+# there) is carried as _PARK_LIT plus the character moved up 0x100, so it is
+# never read as a stand-in: a literal U+E004 took a note's place (44.10).
+_PARK_LIT = chr(0xE01C)
+_RESERVED_RE = re.compile('[' + chr(0xE000) + '-' + chr(0xE009)
+                          + chr(0xE01C) + '-' + chr(0xE01F) + ']')
+_LIT_RE = re.compile(_PARK_LIT + '([' + chr(0xE100) + '-' + chr(0xE109)
+                     + chr(0xE11C) + '-' + chr(0xE11F) + '])')
+
+
 def _park_escapes(text):
+    text = _RESERVED_RE.sub(lambda m: _PARK_LIT + chr(ord(m.group()) + 0x100), text)
     text = text.replace(_BSL + _BSL, _PARK_BSL)      # \\  -> literal backslash
     text = text.replace(_BSL + '*', _PARK_STAR)      # \*  -> literal *
     text = text.replace(_BSL + '_', _PARK_UNDER)     # \_  -> literal _
@@ -111,12 +122,17 @@ def _park_escapes(text):
 
 
 def _restore_escapes(text):
-    return (text.replace(_PARK_STAR, '*')
+    text = (text.replace(_PARK_STAR, '*')
                 .replace(_PARK_UNDER, '_')
                 .replace(_PARK_BRK, '[')
                 .replace(_PARK_BRACE, '{')
                 .replace(_PARK_RBRK, ']')
                 .replace(_PARK_BSL, _BSL))
+    return text      # (a literal _PARK_LIT pair is undone by _parse_inline)
+
+
+def _unlit(m):
+    return chr(ord(m.group(1)) - 0x100)
 
 
 def _escape_all(text):
@@ -210,6 +226,10 @@ def _parse_inline(text, smartquotes=True):
         pos = m.end()
     if pos < len(text):
         out.extend(_note_runs(text[pos:]))
+    for r in out:                    # literal private-use chars back, last of all
+        r["text"] = _LIT_RE.sub(_unlit, r["text"])
+        if r.get("link"):
+            r["link"] = _LIT_RE.sub(_unlit, r["link"])
     return _coalesce(out)
 
 
@@ -366,10 +386,12 @@ def _emph_md(group, force_escape=False, marks=None):
             parts.append(f"[^{r['text']}]")
         elif r.get("index"):
             # the term is written bare (a marker is set aside before emphasis
-            # is read), but for the three characters that would end it early
+            # is read), but for the characters that would end it early (a
+            # bare `]` too: the term then failed to read as one, 44.8)
             parts.append("{index: " + (r["text"].replace(_BSL, _BSL + _BSL)
                                                 .replace('{', _BSL + '{')
-                                                .replace('[', _BSL + '[')) + "}")
+                                                .replace('[', _BSL + '[')
+                                                .replace(']', _BSL + ']')) + "}")
         elif r.get("anchor"):                  # a name is `[\w-]`: nothing to escape
             parts.append("{#" + r["text"] + "}")
         elif r.get("pageref"):
@@ -384,8 +406,9 @@ def _emph_md(group, force_escape=False, marks=None):
 def _label_md(md):
     """A link's words with each `]` escaped: bare, it ended the label early and
     the whole link printed as text (`[Map [draft]](url)`, bug hunt 36.4). Only
-    words can hold one here - a note, index term or anchor in a label has none."""
-    return md.replace(']', _BSL + ']')
+    words can hold one here - a note or anchor has none, and an index term's
+    is escaped already (an odd run of backslashes before it, bug hunt 44.8)."""
+    return re.sub(r'(?<!\\)((?:\\\\)*)\]', lambda m: m.group(1) + _BSL + ']', md)
 
 
 def _emit_runs(runs, force_escape=False, marks=None):
@@ -530,7 +553,11 @@ def _statblock_line(runs):
     # written `[label](address)`: its label alone lost the address.
     def one(r):
         text = _emph_md([r]) if (r["bold"] or r["italic"] or _is_mark(r)) else r["text"]
-        return f'[{text}]({r["link"]})' if r.get("link") else text
+        if not r.get("link"):
+            return text
+        if not (r["bold"] or r["italic"] or _is_mark(r)):
+            text = text.replace('[', _BSL + '[')     # (_emph_md escapes its own)
+        return f'[{_label_md(text)}]({r["link"]})'  # a bare `]` ended it (44.9)
     return "".join(one(r) for r in runs)
 
 
@@ -640,6 +667,8 @@ def from_markdown(raw, smartquotes=True):
 
         # A leading backslash guarding a block marker => literal paragraph text.
         if not in_block and line[:1] == _BSL and _block_collision(line[1:]):
+            if para_buf and manuscript.NOTE_DEF_RE.match(para_buf[0]):
+                flush_para()         # it ends a note, as in manuscript (44.3)
             para_buf.append(line[1:])
             continue
 
@@ -756,7 +785,7 @@ def to_markdown(blocks):
             if b["block_type"]:
                 header += " " + b["block_type"]
                 for k, v in b["attrs"].items():
-                    header += f' {k}="{v}"'
+                    header += f' {k}="{manuscript.attr_value_md(v)}"'
             out.append(header)
             kids = b["children"]
             if b["block_type"] == "poem":

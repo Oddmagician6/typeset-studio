@@ -577,13 +577,22 @@
             return;
           }
           if (child.dataset && (child.dataset.anchor || child.dataset.pageref)) {   // likewise
+            // it keeps the link it sits in: cleared, a linked phrase holding a
+            // page reference pasted as two links (bug hunt 44.12)
             var mk = { text: child.dataset.anchor || child.dataset.pageref, bold: bold,
-                       italic: italic, link: '' };
+                       italic: italic, link: link };
             mk[child.dataset.anchor ? 'anchor' : 'pageref'] = true;
             cur.push(mk);
             return;
           }
           if (child.dataset && child.dataset.block === 'scene') { flush(); blocks.push({ scene: true }); return; }
+          // a table, list, poem or figure copied from this editor comes back
+          // whole, with its attributes: read through its head-less text, a
+          // table was a run of paragraphs (bug hunt 44.4)
+          if (child.dataset && /^(docblock|poem|figure)$/.test(child.dataset.block || '')
+              && child.classList.contains('wb')) {
+            flush(); blocks.push({ doc: readBlockEl(child), copied: true }); return;
+          }
           if (isForeignEl(child)) return;
           // a table's cells keep their columns: `|` is the row's cell break
           // (bug hunt 38.3; run together, a pasted row was one cell)
@@ -623,7 +632,7 @@
       text.replace(/\r\n?/g, '\n').trim().split('\n').forEach(function (ln) {
         var t = ln.replace(/\s+/g, ' ').trim();
         if (!t) { gap = true; return; }
-        if (gap && blocks.length) blocks.push({ runs: [] });
+        if (gap && blocks.length && verse !== 'lines') blocks.push({ runs: [] });
         gap = false;
         blocks.push({ runs: [{ text: t, bold: false, italic: false, link: '' }] });
       });
@@ -667,8 +676,14 @@
     var sel = root.ownerDocument.getSelection();
     if (!sel || !sel.rangeCount) return false;
     var line = lineOf(root, sel.getRangeAt(0).startContainer);
-    return !!(line && line.classList && line.classList.contains('wb-verse'));
+    if (!line || !line.classList) return false;
+    if (line.classList.contains('wb-verse')) return true;
+    // a table row or a list item: each pasted line is a row or item of its
+    // own, where run together two rows became one (bug hunt 44.6)
+    var blk = line.classList.contains('wb-doc-para') && line.closest('.wb-doc');
+    return blk && LINE_BLOCKS.indexOf(blk.dataset.btype || '') !== -1 ? 'lines' : false;
   }
+  var LINE_BLOCKS = ['list', 'center', 'centre', 'right', 'left', 'table', 'statblock'];
 
   // Insert pasted blocks at the caret. The first block joins the line the caret
   // is on, each further one becomes a new line of the same kind (a paragraph at
@@ -684,7 +699,18 @@
     var c = line.classList, top = line.parentNode === root;
     var asText = c.contains('wb-chapter') || c.contains('wb-part') || c.contains('wb-poem-title');
     if (top && !(asText || c.contains('wb-para') || c.contains('wb-subhead'))) return false;
-    if (!top) blocks = blocks.filter(function (b) { return b.runs; });  // no scene inside a block
+    if (!top) {
+      // no block inside a block, but rows copied from a Rich table (or items
+      // from a list) still paste as rows of the table the caret is in
+      var intoLines = c.contains('wb-doc-para');
+      var lines = [];
+      blocks.forEach(function (b) {
+        if (b.runs) lines.push(b);
+        else if (b.copied && intoLines && !/^(poem|figure)$/.test(b.doc.block_type || ''))
+          (b.doc.children || []).forEach(function (k) { if (k.runs) lines.push({ runs: k.runs }); });
+      });
+      blocks = lines;
+    }
     if (!blocks.length) return false;
     // a title takes the pasted words only: a paste of nothing but blocks (a
     // stat block over a selected chapter title) has none, and deleted the title
@@ -733,7 +759,10 @@
       else { el = line.cloneNode(false); appendInline(el, b.runs); }
       last.after(el); last = el;
     });
-    if (last.dataset && (last.dataset.block === 'scene' || last.dataset.block === 'docblock')) {
+    // the words after the caret go in a paragraph of their own below a block:
+    // appended to a poem or figure, which read back only their verses and
+    // caption, they were lost (bug hunt 44.2)
+    if (last.dataset && /^(scene|docblock|poem|figure)$/.test(last.dataset.block)) {
       var p = renderBlock({ type: 'para', runs: [] }); last.after(p); last = p;
     }
     if (last !== line && last.childNodes.length === 1 && last.firstChild.nodeName === 'BR')

@@ -157,9 +157,23 @@ _ATTR_RE       = re.compile(
 
 
 def parse_attrs(text):
-    """`key="value" …` -> {key: value}, in the order written."""
-    return {(m.group(1) or m.group(3)): (m.group(2) if m.group(1) else m.group(4))
+    """`key="value" …` -> {key: value}, in the order written. A value's own
+    ` word\\="` (see attr_value_md) reads back as ` word="`."""
+    return {(m.group(1) or m.group(3)):
+            _ATTR_EQ_ESC.sub(r'\1=', m.group(2) if m.group(1) else m.group(4))
             for m in _ATTR_RE.finditer(text)}
+
+
+_ATTR_EQ = re.compile(r'(\s\w+)=(?=["“”])')
+_ATTR_EQ_ESC = re.compile(r'(\s\w+)\\=(?=["“”])')
+
+
+def attr_value_md(value):
+    """A value as written between an attribute's quotes. A ` word="` in it
+    would read as the next attribute starting (a poem titled
+    `Lines width="wide"` came back `Lines width=`, bug hunt 44.7), so its `=`
+    is written `\\=`."""
+    return _ATTR_EQ.sub(r'\1\\=', str(value))
 
 
 # Backslash escapes for literal emphasis / marker characters. A writer (or the
@@ -861,7 +875,10 @@ def _byline_split_at(title_line):
 def escape_title_pipes(title):
     """A title's literal ` | ` (or leading `| `) escaped, so it does not read
     back as the byline separator: `Salt | Ash` -> `Salt \\| Ash`. A pipe at
-    the end is escaped too: the separator's space would follow it."""
+    the end is escaped too: the separator's space would follow it. A literal
+    `\\|` gains a backslash, since reading a heading drops one before every
+    pipe (bug hunt 44.11)."""
+    title = re.sub(r'\\(?=\|)', lambda m: '\\\\', title)
     return re.sub(r'(^|(?<= ))\|(?= |$)', lambda m: m.group(1) + '\\|', title)
 
 
@@ -1076,6 +1093,7 @@ def parse_markdown(raw, smartquotes=True):
         if not in_block and line[:1] == _BSL and _is_block_line(line[1:]):
             if cur is None:
                 new_chapter(None)
+            flush_note()     # ends a note as the bare marker does (44.3)
             para_buf.append(line[1:])
             continue
 
