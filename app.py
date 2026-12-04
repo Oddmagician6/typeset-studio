@@ -1745,7 +1745,10 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
         # as plain "??", not a link the check below could find (39.10)
         issues = dict(ms.get('ref_issues') or {})
         try:                                 # and the Book settings pages' (41.12)
-            gone = epub.matter_pageref_misses(ms, meta, preset)
+            # a page-by-page ebook leaves the Book settings pages out, and
+            # says so in its own rows (45.9)
+            gone = ([] if fixed_epub.wanted(meta)
+                    else epub.matter_pageref_misses(ms, meta, preset))
         except Exception:
             logging.exception('matter page reference check failed')
             gone = []

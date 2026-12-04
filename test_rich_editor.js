@@ -549,6 +549,28 @@ f.onload = function () {
       { text: 'Aquan ]', bold: false, italic: false, link: 'https://example.test/aquan' }];
     return w.DocModel.toMarkdown(b);
   });
+  // ---- bug hunt round 11, section 45: regressions from 1.16.5
+  run('bh45-paste-cell-br', function () {
+    // a `<br>` inside a pasted cell stays in the cell
+    loadMd('# One\n\n~~~ table\nRegion | Count\nSouth | 4\n~~~\n');
+    var row = rich.querySelectorAll('.wb-doc[data-btype="table"] .wb-doc-para')[1];
+    caret(row, true); enter();
+    paste('<table><tr><td>North<br>Harbor</td><td>East</td></tr></table>', 'North Harbor\tEast');
+    return getMd();
+  });
+  run('bh45-model', function () {
+    // a literal ` word\="` in an attribute value, and a stat block link
+    // label holding a literal backslash before `]`
+    var M = w.DocModel;
+    var lit = 'Example width\\="wide"';
+    var md = M.toMarkdown([{ type: 'docblock', block_type: 'poem', attrs: { title: lit },
+      children: [{ type: 'stanza', lines: [{ runs: [{ text: 'A', bold: false, italic: false, link: '' }] }] }] }]);
+    var b = M.fromMarkdown('# One\n\n~~~ statblock\n# Imp\nLanguages: Aquan\n~~~\n');
+    var sb = b.filter(function (x) { return x.type === 'docblock'; })[0];
+    sb.children[1].runs = [{ text: 'Languages: ', bold: false, italic: false, link: '' },
+      { text: 'A\\]', bold: false, italic: false, link: 'https://example.test/a' }];
+    return [md, String(M.fromMarkdown(md)[0].attrs.title === lit), M.toMarkdown(b)];
+  });
   run('bh44-paste-poem-mid', function () {
     // a fenced poem pasted mid-paragraph keeps the words after the caret
     loadMd('# One\n\nBefore after.\n');

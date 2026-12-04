@@ -564,7 +564,9 @@
           }
           if (child.nodeType !== 1) return;
           if (child.tagName === 'BR') {
-            if (verse) flush();                    // a line break is a new verse
+            // a line break is a new verse or line, but not inside a pasted
+            // table cell: there it ended the row mid-cell (bug hunt 45.3)
+            if (verse && !inCell) flush();
             else cur.push({ text: ' ', bold: bold, italic: italic, link: link });
             return;
           }

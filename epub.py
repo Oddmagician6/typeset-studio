@@ -324,8 +324,11 @@ def matter_pageref_misses(ms, meta, preset):
     (bug hunt 41.12)."""
     names = []
     for sec in _matter.present(meta or {}):
-        markup = _ms_inline(meta[sec['key']], False)
-        names += [n for n in _MS_PAGEREF_TAG_RE.findall(markup) if n not in names]
+        # its paragraphs as the page sets them: a `{page:` and its name on
+        # two lines are one reference there (bug hunt 45.9)
+        for para in _matter.blocks(meta[sec['key']].strip(), sec['style']):
+            markup = _ms_inline(para, False)
+            names += [n for n in _MS_PAGEREF_TAG_RE.findall(markup) if n not in names]
     if not names:
         return []
     _, hrefs = _apply_page_refs((ms or {}).get('chapters') or [], meta, preset or {})
@@ -371,7 +374,12 @@ def lang_tag_ok(v):
     if not _LANG_RE.match(v):
         return False
     seen = set()
-    for sub in v.lower().split('-x-')[0].split('-')[1:]:
+    parts = v.lower().split('-')
+    # Everything after `x` is private use, where one-letter subtags may
+    # repeat (`x-a-a`, bug hunt 45.10).
+    for sub in ([] if parts[0] == 'x' else parts[1:]):
+        if sub == 'x':
+            break
         if len(sub) == 1:
             if sub in seen:
                 return False
@@ -1044,8 +1052,10 @@ def _table_shares(raw, cols):
     if not shares or not all(math.isfinite(v) for v in shares):
         return None
     shares = (shares + [shares[-1]] * cols)[:cols]
-    if sum(shares) <= 0:                     # e.g. "0,0,1" on two columns
+    top = max(shares)                        # `1e308,1e308` sums to inf (45.8)
+    if top <= 0:                     # e.g. "0,0,1" on two columns
         return None
+    shares = [s / top for s in shares]
     return [s / sum(shares) for s in shares]
 
 

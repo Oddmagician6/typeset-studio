@@ -4993,8 +4993,10 @@ class BleedPlate(Flowable):
         # set it (41.4)
         keys = [k for k in keys if k not in doc._fn_drawn]
         for k in keys:
-            keys += [c for c in doc._fn_cites.get(k, ()) if c not in keys
-                     and c not in doc._fn_drawn]
+            # one at a time: a note citing [^b] twice added b twice (45.1)
+            for c in doc._fn_cites.get(k, ()):
+                if c not in keys and c not in doc._fn_drawn:
+                    keys.append(c)
         for k in keys:
             doc._plated.setdefault(k, doc.page)
         return [(k, doc._fn_flow[k]) for k in keys if k in doc._fn_flow]
@@ -5500,6 +5502,10 @@ def _table_widths(measured, attrs, target_w, size, pad):
             shares = []
         if shares and all(math.isfinite(v) for v in shares):
             shares = (shares + [shares[-1]] * cols)[:cols]
+            # scaled to the largest first: `1e308,1e308` sums to inf
+            # (bug hunt 45.8)
+            top = max(shares)
+            shares = [v / top for v in shares] if top > 0 else shares
         if shares and sum(shares) > 0 and all(math.isfinite(v) for v in shares):
             return _floor_widths([target_w * s / sum(shares) for s in shares],
                                  target_w, pad + size)
@@ -7292,9 +7298,12 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
             if ncols == 2 and kind == 'doc_block' and _spans(block):
                 _flush_run()
                 blk_meta = block[2] if len(block) > 2 else {}
-                page_story.extend(_pos_flows(
-                    _render_doc_block(val, preset, fonts, st, page_w,
-                                      hyph=hyph, block_meta=blk_meta), idx, bi))
+                flows = _render_doc_block(val, preset, fonts, st, page_w,
+                                          hyph=hyph, block_meta=blk_meta)
+                for fl in flows:
+                    if isinstance(fl, BleedPlate):
+                        fl.fn_ch = idx      # in two columns too (45.2)
+                page_story.extend(_pos_flows(flows, idx, bi))
                 flush_next = True
                 continue
             if kind == 'scene':
@@ -7525,7 +7534,8 @@ def _note_cites(chapters):
     out = {}
     for i, ch in enumerate(chapters, start=1):
         for note in ch.get('notes') or []:
-            cited = [(i, int(m.group(1))) for m in _NOTE_MARK_RE.finditer(note.get('text') or '')]
+            cited = list(dict.fromkeys(
+                (i, int(m.group(1))) for m in _NOTE_MARK_RE.finditer(note.get('text') or '')))
             if cited:
                 out[(i, note['n'])] = cited
     return out
@@ -7663,6 +7673,29 @@ def rgb_usage(path):
 _ALPHA_RE = re.compile(r'/(?:ca|CA)\s+([0-9.]+)')
 
 
+def _strip_pdf_strings(obj):
+    """A PDF object's source without its literal `(...)` strings, which may
+    nest balanced parentheses and escape any character with a backslash. A title
+    such as `PDF Reference /ca 0.5` is text, not an opacity (bug hunt 45.11)."""
+    out, depth, i = [], 0, 0
+    while i < len(obj):
+        c = obj[i]
+        if depth:
+            if c == '\\':
+                i += 1
+            elif c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+        elif c == '(':
+            depth = 1
+            out.append('()')
+        else:
+            out.append(c)
+        i += 1
+    return ''.join(out)
+
+
 def live_transparency(path):
     """How many things in a PDF are see-through: graphics states with an
     opacity under 1 and pictures with a soft mask. ReportLab writes a state
@@ -7680,10 +7713,26 @@ def live_transparency(path):
                 continue
             if '/Image' in obj and re.search(r'/SMask\s+\d', obj):
                 n += 1
-            elif any(float(v) < 0.999 for v in _ALPHA_RE.findall(obj)
+            elif any(float(v) < 0.999 for v in _ALPHA_RE.findall(_strip_pdf_strings(obj))
                      if v.count('.') <= 1 and v != '.'):
                 n += 1
     return n
+
+
+def _pdf_box(doc, page, key):
+    """A page's own `key` box in PDF coordinates, or None."""
+    import fitz
+    kind, val = doc.xref_get_key(page.xref, key)
+    if kind == 'xref':                        # `/TrimBox 12 0 R`
+        val = doc.xref_object(int(val.split()[0]), compressed=True).strip()
+        kind = 'array' if val.startswith('[') else kind
+    if kind != 'array':
+        return None
+    try:
+        x0, y0, x1, y1 = (float(v) for v in val.strip('[] ').split())
+    except ValueError:
+        return None
+    return fitz.Rect(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
 
 
 def _box_in(inner, outer, tol=0.5):
@@ -7728,9 +7777,12 @@ def press_check(path, colour=False):
             if doc.xref_get_key(page.xref, 'TrimBox')[0] == 'null':
                 no_trim.append(page.number + 1)
                 continue
-            media, trim = page.mediabox, page.trimbox
-            bleed = (page.bleedbox if doc.xref_get_key(page.xref, 'BleedBox')[0] != 'null'
-                     else media)
+            # all three as written in the file: PyMuPDF gives the media box
+            # in PDF space but flips trim and bleed top-down, so a page whose
+            # origin isn't 0,0 failed a sound box (bug hunt 45.12)
+            media = page.mediabox
+            trim = _pdf_box(doc, page, 'TrimBox') or fitz.Rect()
+            bleed = _pdf_box(doc, page, 'BleedBox') or media
             if trim.is_empty or not _box_in(trim, bleed) or not _box_in(bleed, media):
                 bad_box.append(page.number + 1)
         for xref in range(1, doc.xref_length()):

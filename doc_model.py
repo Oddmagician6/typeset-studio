@@ -556,6 +556,9 @@ def _statblock_line(runs):
         if not r.get("link"):
             return text
         if not (r["bold"] or r["italic"] or _is_mark(r)):
+            # plain words are literal: a backslash before a bracket is the
+            # writer's, so it is doubled, or `A\]` came back `A]` (45.6)
+            text = re.sub(r'(\\+)(?=[\[\]])', lambda m: m.group(1) * 2, text)
             text = text.replace('[', _BSL + '[')     # (_emph_md escapes its own)
         return f'[{_label_md(text)}]({r["link"]})'  # a bare `]` ended it (44.9)
     return "".join(one(r) for r in runs)
