@@ -1510,6 +1510,11 @@ def _preflight(build_result, preset, page_count, paper=None, binding=None, retai
             + ' - those print as blank boxes or not at all. Pick a style whose font '
               'has them, or upload one that does')})
 
+    if build_result.get('cover_overflow'):          # bug hunt 49.10
+        checks.append({'label': 'Cover copy', 'ok': False, 'detail': (
+            'The front cover\u2019s copy is too long to fit: it runs past the footer, '
+            'so its last lines are left off. Shorten it in the cover editor')})
+
     if build_result.get('cover_glyphs_missing'):
         checks.append({'label': 'Cover lettering', 'ok': False, 'detail': (
             'The cover\u2019s fonts have no letters for '
@@ -1777,6 +1782,12 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
         # the EPUB's own checks only see a cover it declares: one left off
         # because its template was deleted read as all clear
         checks += _missing_checks(template_gone=meta.get('cover_template') or '?')
+    if meta is not None and meta.get('cover_overflow'):
+        # its cover is page 1 of the book, rasterised: copy cut short there
+        # is cut short here too (49.10)
+        checks.append({'label': 'Cover copy', 'ok': False, 'detail': (
+            'The front cover\u2019s copy is too long to fit: it runs past the footer, '
+            'so its last lines are left off. Shorten it in the cover editor')})
     extra = _run_epubcheck(path)
     if extra:
         checks.append(extra)
@@ -3682,7 +3693,8 @@ def _cover_page_jpeg(preset, meta, jpg_path):
     the book itself carries it, which is the only version worth sending to a
     shop. Typesets one cover page over a stub manuscript rather than the whole book.
     Raises on any failure (no PyMuPDF/Pillow, a render error) — callers decide
-    whether a missing cover is fatal.
+    whether a missing cover is fatal. Returns whether the cover's copy ran
+    past its room (49.10).
     """
     import fitz
     from PIL import Image
@@ -3705,7 +3717,7 @@ def _cover_page_jpeg(preset, meta, jpg_path):
         cover_meta.update(front_matter='none', include_toc=False,
                           right_hand_starts=False, bleed=False)
         stub = manuscript.parse_markdown('# Cover\n\nCover.', smartquotes=False)
-        engine.build_pdf(stub, preset, pdf_path, cover_meta)
+        over = bool(engine.build_pdf(stub, preset, pdf_path, cover_meta).get('cover_overflow'))
 
         with fitz.open(pdf_path) as doc:
             page = doc[0]
@@ -3718,6 +3730,7 @@ def _cover_page_jpeg(preset, meta, jpg_path):
         # JPEG, else a photographic-family cover makes a multi-megabyte ebook.
         Image.open(io.BytesIO(png)).convert('RGB').save(
             jpg_path, 'JPEG', quality=88, optimize=True)
+        return over
     finally:
         try:
             os.remove(pdf_path)
@@ -3770,7 +3783,7 @@ def _epub_cover(preset, meta):
     os.close(jpg_fd)
     try:
         try:
-            _cover_page_jpeg(preset, meta, jpg_path)
+            over = _cover_page_jpeg(preset, meta, jpg_path)
             img_path = jpg_path
         except Exception:
             logging.exception('cover page for EPUB failed; building without it')
@@ -3779,6 +3792,8 @@ def _epub_cover(preset, meta):
         if img_path:
             out = dict(meta)
             out['cover_image'] = img_path
+            if over:
+                out['cover_overflow'] = True
             yield out
         elif engine._front_art(meta) and not _image_file_ok(engine._front_art(meta)):
             # damaged art: no cover beats a cover image no reader can open
@@ -3910,12 +3925,16 @@ def cover_preview():
         fd, tmp_path = tempfile.mkstemp(suffix='.pdf')
         os.close(fd)
         try:
-            engine.build_pdf(ms, preset, tmp_path, meta)
+            res = engine.build_pdf(ms, preset, tmp_path, meta)
             doc = fitz.open(tmp_path)
             pix = doc[0].get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
             b64 = base64.b64encode(pix.tobytes('png')).decode()
             doc.close()
-            return jsonify({'ok': True, 'image': f'data:image/png;base64,{b64}'})
+            # copy cut at the footer, as the wrap preview says it (49.10)
+            warns = _wrap_warnings({'overflow': ['front cover']
+                                    if res.get('cover_overflow') else []})
+            return jsonify({'ok': True, 'image': f'data:image/png;base64,{b64}',
+                            'warnings': warns})
         finally:
             try:
                 os.remove(tmp_path)
@@ -4311,7 +4330,7 @@ def _clean_design(design):
     elements, sized within reason. Anything else is refused, not repaired."""
     if not isinstance(design, dict) or not isinstance(design.get('elements'), list):
         return None
-    els = [e for e in design['elements'] if isinstance(e, dict)]
+    els = [wrap_design.coerce_numbers(e) for e in design['elements'] if isinstance(e, dict)]
     if _design_too_big(els):
         return None
     return wrap_design.upgrade({'elements': els})
@@ -4533,7 +4552,7 @@ def _page_designs(proj):
             # out: the designer threw reading it and the page would not open
             if not all(isinstance(e, dict) for e in d['elements']):
                 d = dict(d, elements=[e for e in d['elements'] if isinstance(e, dict)])
-            out.append(d)
+            out.append(wrap_design.coerce_design(d))     # "0.5" saved as text (49.3)
     return out
 
 
@@ -4634,6 +4653,7 @@ def _page_designer_save(pid, body, name, design):
         proj['page_renames'] = renames
     else:
         proj.pop('page_renames', None)
+    _move_taken(proj, was if old is not None and name != was else None, name)
     proj['updated'] = saved
     # renamed: the manuscript places it by its new name too (#75b-2), so the
     # page plan and the build keep it where it was
@@ -4655,6 +4675,26 @@ def _page_designer_save(pid, body, name, design):
     return jsonify(ok=True, name=name, saved=saved, designs=_page_info(proj)['designs'])
 
 
+def _move_taken(proj, was, name):
+    """A page taken out of the Page Plan is remembered by name (`plan_taken`,
+    47.8). Renamed `was` -> `name`, the memory goes with it; `name` new (or
+    deleted, `was` None), whatever was remembered under it is another page's,
+    and goes: a new page of an old name took its side and description, and
+    the renamed one lost them (bug hunt 49.11)."""
+    taken = {k: v for k, v in (proj.get('plan_taken') or {}).items()
+             if isinstance(k, str) and isinstance(v, str)}
+    taken.pop(wrap_design.page_name(name), None)
+    if was:
+        text = taken.pop(wrap_design.page_name(was), None)
+        if text:
+            taken[wrap_design.page_name(name)] = page_plan.rename(
+                text, was, name, key=wrap_design.page_name)
+    if taken:
+        proj['plan_taken'] = taken
+    else:
+        proj.pop('plan_taken', None)
+
+
 @app.route('/page-designer/<pid>/delete', methods=['POST'])
 def page_designer_delete(pid):
     name = wrap_design.page_name((request.get_json(silent=True) or {}).get('name'))
@@ -4664,6 +4704,7 @@ def page_designer_delete(pid):
         gone = wrap_design.find_page(designs, name)
         if gone is not None:
             designs.remove(gone)
+            _move_taken(proj, None, name)       # nothing of it for a page made later
             if designs:
                 proj['page_designs'] = designs
             else:
@@ -5882,6 +5923,7 @@ def generate():
 
     out_name  = ''
     epub_name = ''
+    epub_cover_over = False
     screen_name = ''
 
     build_result = None
@@ -5916,6 +5958,7 @@ def generate():
             with _epub_cover(preset, meta) as emeta:
                 epub.build_epub(ms, preset, os.path.join(OUT_DIR, epub_name),
                                 _with_print_pages(emeta, build_result))
+                epub_cover_over = bool(emeta.get('cover_overflow'))
         except Exception as exc:
             logging.error('EPUB build failed: %s', traceback.format_exc())
             flash(f'EPUB build failed: {exc}')
@@ -5938,7 +5981,9 @@ def generate():
                            chapters=chapters, ms_path=ms_path, ms_type=ms_type,
                            cover_path=cover_path, from_project=None, fmt=fmt,
                            spec=spec, preflight=preflight, press=press,
-                           epub_preflight=_epub_preflight(epub_name, ms, meta, preset))
+                           epub_preflight=_epub_preflight(
+                               epub_name, ms, dict(meta, cover_overflow=epub_cover_over),
+                               preset))
 
 
 # ----------------------------------------------------------------- preview
@@ -7420,6 +7465,7 @@ def _build_project_with(pid, proj, preset, raw, meta, cover_path, started, creat
                 epub.build_epub(ms_parsed, preset,
                                 os.path.join(OUT_DIR, res['epub_name']),
                                 _with_print_pages(emeta, res.get('build_result')))
+                res['epub_cover_over'] = bool(emeta.get('cover_overflow'))
         except Exception as exc:
             logging.error('EPUB build failed: %s', traceback.format_exc())
             res['warnings'].append(f'EPUB build failed: {exc}')
@@ -7507,8 +7553,10 @@ def project_generate(pid):
                            ms_type=proj.get('manuscript_type', 'file'),
                            cover_path=res['cover_path'], from_project=pid, fmt=res['fmt'],
                            spec=spec, preflight=preflight, press=press,
-                           epub_preflight=_epub_preflight(epub_name, res['ms_parsed'],
-                                                          res['meta'], preset))
+                           epub_preflight=_epub_preflight(
+                               epub_name, res['ms_parsed'],
+                               dict(res['meta'], cover_overflow=res.get('epub_cover_over')),
+                               preset))
 
 
 @app.route('/project/<pid>/rebuild', methods=['POST'])

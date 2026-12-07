@@ -87,8 +87,9 @@ def upper_for(text, lang):
     return 'Ή'.join(_greek_caps(s) for s in parts)
 
 
-# A standalone `ή`, precomposed (U+03AE or the oxia U+1F75) after NFC.
-_GREEK_OR = re.compile('(?<![\\ẁ-ͯ])[ήή](?![\\ẁ-ͯ])')
+# A standalone `ή`, precomposed (U+03AE or the oxia U+1F75) after NFC, or
+# already a capital `Ή` (U+0389, U+1FCB): it lost its accent too (49.9).
+_GREEK_OR = re.compile('(?<![\\ẁ-ͯ])[ήήΉΉ](?![\\ẁ-ͯ])')
 
 
 def _greek_caps(text):
@@ -1087,6 +1088,10 @@ def parse_markdown(raw, smartquotes=True):
                'note_defs': {}}
         if part_tail and title is None and not byline:
             unnumbered = True           # a part's text before its first heading
+            if part_tail == 'ended':
+                # it was the end of the chapter before until 1.16.6: it takes
+                # no `#chapter-N` of its own, so links keep their place (49.4)
+                cur['part_text'] = True
         part_tail = False
         if unnumbered:
             cur['unnumbered'] = True
@@ -1149,10 +1154,13 @@ def parse_markdown(raw, smartquotes=True):
                 # marker in Page Plan) lost its divider (bug hunt 47.2). Text
                 # with no heading of its own opens an untitled, unnumbered
                 # chapter: the part's own pages, with no "Chapter N" made up
+                # A marker on the first line counts too: its text took "Chapter
+                # 1", and a blank line above the marker changed that (49.7)
+                part_tail = 'lead'
                 if cur is not None:
                     flush_note()
                     cur = None
-                    part_tail = True
+                    part_tail = 'ended'
                 continue
 
         # ~~~ fence — toggle doc-block mode; optional type + attrs on opening line
@@ -1318,7 +1326,7 @@ def chapter_anchors(chapter, idx):
     The positional form is always present, so a chapter with no title (or a
     title that slugs to nothing) can still be linked to.
     """
-    names = [f'chapter-{idx}']
+    names = [f'chapter-{idx}'] if idx is not None else []
     slug = slugify(chapter.get('title') or '')
     if slug and slug not in names:
         names.append(slug)
@@ -1339,11 +1347,21 @@ def book_anchors(chapters):
     # Every positional `chapter-N` is reserved up front: a first chapter
     # titled "Chapter 2" took `chapter-2` as its slug and the real second
     # chapter's positional name became `chapter-2-2`.
-    taken, out, nxt = {f'chapter-{i}' for i in range(1, len(chapters) + 1)}, [], {}
-    for idx, ch in enumerate(chapters, 1):
+    # A part's untitled text after a chapter (`part_text`) has no position:
+    # until 1.16.6 it ended the chapter before, and numbering it moved every
+    # later chapter's `#chapter-N` on by one (bug hunt 49.4).
+    pos, p = [], 0
+    for i, ch in enumerate(chapters):
+        if ch.get('part_text') and i:
+            pos.append(None)
+        else:
+            p += 1
+            pos.append(p)
+    taken, out, nxt = {f'chapter-{i}' for i in range(1, p + 1)}, [], {}
+    for idx, ch in zip(pos, chapters):
         names = []
         for k, name in enumerate(chapter_anchors(ch, idx)):
-            if k and name in taken:
+            if (k or idx is None) and name in taken:
                 n = nxt.get(name, 2)
                 while f'{name}-{n}' in taken:
                     n += 1

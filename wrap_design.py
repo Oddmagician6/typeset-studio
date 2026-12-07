@@ -349,6 +349,7 @@ def draw_elements(c, design, g, H, live=None):
     for el in design.get('elements', []):
         if not isinstance(el, dict) or el.get('hidden'):
             continue
+        el = coerce_numbers(el)
         # one element that can't be drawn (`opacity: "opaque"`) is left off on
         # its own: it took the whole page - both halves of a spread - down to
         # a "missing page design" stand-in (bug hunt 48.5). `missing` names it
@@ -383,6 +384,44 @@ def bad_numbers(el):
                 or v in (float('inf'), float('-inf')):
             out.append(k)
     return out
+
+
+def coerce_numbers(el):
+    """Element `el` with its numbers that were saved as text ("0.5") made
+    numbers. Before 1.16.6 drawing read them with float(), so a design saved
+    that way printed; refusing it lost the layer and its save (bug hunt 49.3).
+    Anything else is returned as it is."""
+    if not isinstance(el, dict):
+        return el
+    fix = {}
+    for k in _NUMBERS:
+        v = el.get(k)
+        if isinstance(v, str):
+            try:
+                n = float(v.strip())
+            except ValueError:
+                continue
+            if n == n and n not in (float('inf'), float('-inf')):
+                fix[k] = int(n) if n.is_integer() and k not in ('opacity',) else n
+    return dict(el, **fix) if fix else el
+
+
+def coerce_design(design):
+    """A design with each element's numbers-as-text made numbers."""
+    if not isinstance(design, dict) or not isinstance(design.get('elements'), list):
+        return design
+    els = [coerce_numbers(e) for e in design['elements']]
+    if all(a is b for a, b in zip(els, design['elements'])):
+        return design
+    return dict(design, elements=els)
+
+
+def _drawn(design):
+    """The elements drawing doesn't leave off for a value that isn't a
+    number: the checks measure what is drawn, and an unreadable place made
+    them throw and fail the build (bug hunt 49.2)."""
+    els = (coerce_numbers(el) for el in (design or {}).get('elements', []) or [])
+    return [el for el in els if isinstance(el, dict) and not bad_numbers(el)]
 
 
 def alpha_of(el):
@@ -874,6 +913,7 @@ def upgrade(design):
     aren't stacked."""
     if not isinstance(design, dict) or not isinstance(design.get('elements'), list):
         return design
+    design = coerce_design(design)
     els = design['elements']
     if any(isinstance(e, dict) and e.get('type') == 'barcode' for e in els):
         return design
@@ -1056,7 +1096,7 @@ def missing(design):
     for el in design.get('elements', []):
         if not isinstance(el, dict) or el.get('hidden'):
             continue
-        if bad_numbers(el):                          # draw_elements leaves it off (48.5)
+        if bad_numbers(coerce_numbers(el)):          # draw_elements leaves it off (48.5)
             unreadable.add(str(el.get('label') or el.get('id') or el.get('type') or '?'))
         elif el.get('type') == 'text' and not font_file(el.get('font')) \
                 and (el.get('text') or '').strip():
@@ -1089,7 +1129,7 @@ def text_off_page(design, g):
     x1 = g['wrap_w'] - g['edge']
     y1 = g['wrap_h'] - g['edge']
     eps = 0.01
-    for el in design.get('elements', []):
+    for el in _drawn(design):
         if (not isinstance(el, dict) or el.get('hidden') or el.get('type') != 'text'
                 or not (el.get('text') or '').strip()):
             continue
@@ -1107,7 +1147,7 @@ def asset_stamp(design):
     cached render of it must also be keyed on, or it kept showing a picture
     after the file had gone (bug hunt 35.14)."""
     out = []
-    for el in design.get('elements', []) or []:
+    for el in _drawn(design):
         if not isinstance(el, dict):
             continue
         for key, find in (('src', art_file), ('font', font_file)):
@@ -1128,7 +1168,7 @@ def glyphs_missing(design):
     they print blank, so the package checks say so (a missing font file is
     `missing`'s business)."""
     out = set()
-    for el in design.get('elements', []):
+    for el in _drawn(design):
         if not isinstance(el, dict) or el.get('hidden') or el.get('type') != 'text':
             continue
         text = el.get('text') or ''
@@ -1152,7 +1192,7 @@ def placed_images(design, g):
     """[(path, w, h)] in inches for every picture in a design that can be drawn - what
     a resolution check measures each one against."""
     out = []
-    for el in design.get('elements', []):
+    for el in _drawn(design):
         if el.get('type') != 'image' or el.get('hidden'):
             continue
         path = drawable_art(el.get('src'))
@@ -1181,7 +1221,7 @@ def print_warnings(design, g):
             return f'Picture: {el.get("src")}'
         return 'Ellipse' if el.get('type') == 'ellipse' else 'Shape'
 
-    for el in design.get('elements', []):
+    for el in _drawn(design):
         if el.get('hidden'):
             continue
         t = el.get('type')
@@ -1206,7 +1246,7 @@ def print_warnings(design, g):
     # text across a fold or the trim: the designer's "Outside the safe zone"
     # (bug hunt 46.10), which the package used to leave out
     if not g.get('page'):
-        outside = [label_text(el) for el in design.get('elements', [])
+        outside = [label_text(el) for el in _drawn(design)
                    if el.get('type') == 'text' and not el.get('hidden')
                    and el.get('anchor', 'sheet') != 'sheet' and _outside_safe(g, el)]
         if outside:
@@ -1231,7 +1271,15 @@ def text_bbox(g, el):
     blank = blank_of(el)
     h = sum(step * (1.0 if ln.strip() else blank) for ln in lines) / 72.0
     if el.get('w'):
+        # the box, and past it any word too long to break: it is drawn whole,
+        # out past the box's side, where the checks have to see it (49.5)
         w = el['w']
+        lo, hi = 0.0, w * 72.0
+        for ln, dx, _b, _words in text_layout(el):
+            if ln.strip():
+                lw = line_width(ln, el)
+                lo, hi = min(lo, dx), max(hi, dx + lw)
+        x, w = x + lo / 72.0, (hi - lo) / 72.0
     else:
         w = max([line_width(ln, el) for ln in lines] + [0.0]) / 72.0
         if el.get('align') == 'center':
@@ -1457,7 +1505,7 @@ def reaches_edge(design, g):
     sliver beside."""
     e, near = g['edge'], 0.02
     W, H = g['wrap_w'], g['wrap_h']
-    for el in (design or {}).get('elements', []):
+    for el in _drawn(design):
         if not isinstance(el, dict) or el.get('hidden') \
                 or el.get('type') not in ('rect', 'ellipse', 'image', 'vector'):
             continue
@@ -1475,7 +1523,7 @@ def page_words(design, trim_w=None, trim_h=None):
     spread's left page before its right). Given the trim, a spread's box is
     placed by where it sits on the sheet: one dragged across the fold keeps
     its old anchor, so the anchor alone can put it on the wrong page."""
-    texts = [el for el in (design or {}).get('elements', [])
+    texts = [el for el in _drawn(design)
              if isinstance(el, dict) and el.get('type') == 'text' and not el.get('hidden')
              and str(el.get('text', '')).strip()]
     if trim_w and trim_h:

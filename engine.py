@@ -2192,6 +2192,7 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
     canv.saveState()
 
     top = y0 + h - 0.9 * inch
+    ink = None                           # the lowest line drawn, for the warning
     if side == 'front':
         title = _up(meta.get('title') or '')
         if title:
@@ -2205,6 +2206,7 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
                 lines = _wrap_tracked(title, cf['display'], tsz, colw, 1.2)
             for ln in _break_overlong(lines, cf['display'], tsz, colw, 1.2):
                 _tracked_centre(canv, cx, top, ln, cf['display'], tsz, 1.2)
+                ink = top
                 top -= tsz + 4
             top -= 10
         body = ((meta.get('cover_jacket_blurb') or '').strip()
@@ -2238,7 +2240,6 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
                 pass
         body = meta.get('cover_author_bio') or ''
 
-    low = top
     if body:
         canv.setFillColor(_pal_color(tpl, 'ink'))
         yy = top
@@ -2251,7 +2252,7 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
                 # PDF text state, so the tracking set by the line above would
                 # still be in force and the flap copy would run past its fold
                 _tracked_left(canv, x0 + pad, yy, ln, cf['serif'], size, 0.0)
-                low = yy
+                ink = yy
                 yy -= lead
 
     st = tpl.get('studio', {})
@@ -2264,8 +2265,9 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
     canv.restoreState()
     # Whether the copy ran past its room - into the imprint, or off the flap -
     # for the caller to warn about: the flap has no smaller size to fall back to
+    # (the title too: a long one with no copy under it ran off unwarned, 49.6)
     floor = y0 + (0.55 * inch + 12 if studio else 0.4 * inch)
-    return bool(body) and low - size * 0.25 < floor
+    return ink is not None and ink - size * 0.25 < floor
 
 
 def _depth(font, size):
@@ -3288,6 +3290,69 @@ class ColumnRun(Flowable):
             c.restoreState()
 
 
+class _LeadSpan(Flowable):
+    """Headings in two columns (`lead`, a ColumnRun) that head a block set
+    across both columns (`flows`). They go over with the block when the
+    block can't start under them; otherwise they are set here as they are.
+
+    It measures each part at the page's real height. A KeepTogether did this
+    before: it measured the column run at unlimited height (and cached that
+    layout, so a run taller than the page could then no longer split: bug
+    hunt 49.1), and counted a kept figure's "split me" height as the
+    figure's own, sending a heading and figure that fit to the next page
+    (49.8)."""
+
+    _MIN_LEAD = 12.0          # what has to fit under the headings: a line or so
+
+    def __init__(self, lead, flows):
+        super().__init__()
+        self._lead, self._flows = lead, list(flows)
+
+    def wrap(self, aW, aH):
+        return aW, 0xffffff                  # it always splits: see split()
+
+    def _block_fits(self, aW, room):
+        """Whether the block's first real part starts in `room`."""
+        from reportlab.platypus.flowables import _listWrapOn
+        canv = self.canv
+        for f in self._flows:
+            if isinstance(f, KeepTogether):
+                h = _listWrapOn(f._content, aW, canv)[1]
+                trivial = False
+            else:
+                h = f.wrapOn(canv, aW, max(room, 0))[1]
+                trivial = h <= self._MIN_LEAD or isinstance(f, (Spacer, HRule))
+            h += f.getSpaceBefore()
+            if h <= room + _COL_EPS:
+                if not trivial:
+                    return True
+                room -= h
+                continue
+            if not isinstance(f, KeepTogether) and room > self._MIN_LEAD:
+                try:
+                    if len(f.splitOn(canv, aW, room)) >= 2:
+                        return True
+                except Exception:
+                    pass
+            return False
+        return True
+
+    def split(self, aW, aH):
+        lead = self._lead
+        lead.canv = self.canv
+        cols, rest = lead._plan(aW, aH)
+        frame = getattr(self, '_frame', None)
+        at_top = bool(getattr(frame, '_atTop', False))
+        if not rest:
+            used = max(c[1] for c in cols) if any(c[0] for c in cols) else 0.0
+            if self._block_fits(aW, aH - used - lead.getSpaceAfter()):
+                return [lead] + self._flows
+        if at_top:                    # a fresh page does no better: set it as it comes
+            return [lead] + self._flows
+        from reportlab.platypus.doctemplate import FrameBreak
+        return [FrameBreak(), lead] + self._flows
+
+
 class HRule(Flowable):
     """Thin horizontal rule for framing document blocks."""
     def __init__(self, color=(0.55, 0.55, 0.55), thickness=0.5):
@@ -3681,7 +3746,11 @@ class BookDoc(BaseDocTemplate):
         bleed = self._bleed_rect(1) if self._bleed else None
         _paint_gradient(canv, tpl.get('palette', {}), *(bleed or (0, 0, self._pw, self._ph)))
         _paint_background(canv, tpl, 0, 0, self._pw, self._ph, bleed=bleed)
-        _paint_cover_front(canv, tpl, cf, self.meta, 0, 0, self._pw, self._ph, bleed=bleed)
+        # copy cut short at the footer is said, as the wrap says it: the cover
+        # page, its proof and the ebook's cover dropped the warning (49.10)
+        if _paint_cover_front(canv, tpl, cf, self.meta, 0, 0, self._pw, self._ph,
+                              bleed=bleed):
+            getattr(self, '_cover_flags', {})['over'] = True
 
     def handle_pageBegin(self):
         """Reset the page's markers, then shrink the frame if notes go at the foot.
@@ -7428,7 +7497,7 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
                         fl.fn_ch = idx      # in two columns too (45.2)
                 flows = _pos_flows(flows, idx, bi)
                 if lead:
-                    flows = [KeepTogether([_column_run(lead, preset)] + list(flows))]
+                    flows = [_LeadSpan(_column_run(lead, preset), flows)]
                 page_story.extend(flows)
                 flush_next = True
                 continue
@@ -7793,7 +7862,7 @@ def rgb_usage(path):
             ops += len(_RGB_OP_RE.findall(page.read_contents().decode('latin-1')))
         for xref in range(1, doc.xref_length()):
             try:
-                obj = doc.xref_object(xref, compressed=True) or ''
+                obj = _pdf_obj(doc, xref)
             except Exception:
                 continue
             if '/Image' in obj and '/DeviceRGB' in obj:
@@ -7831,6 +7900,14 @@ def _strip_pdf_strings(obj):
     return ''.join(out)
 
 
+def _pdf_obj(doc, xref):
+    """An object's source with its literal strings emptied: the scanners look
+    for names (`/DeviceRGB`, `/SMask`), and a title holding those words
+    counted as an RGB gradient or a soft mask (bug hunt 49.14)."""
+    obj = doc.xref_object(xref, compressed=True) or ''
+    return _strip_pdf_strings(obj) if '(' in obj else obj
+
+
 def live_transparency(path):
     """How many things in a PDF are see-through: graphics states with an
     opacity under 1 and pictures with a soft mask. ReportLab writes a state
@@ -7843,12 +7920,12 @@ def live_transparency(path):
     with fitz.open(path) as doc:
         for xref in range(1, doc.xref_length()):
             try:
-                obj = doc.xref_object(xref, compressed=True) or ''
+                obj = _pdf_obj(doc, xref)
             except Exception:
                 continue
             if '/Image' in obj and re.search(r'/SMask\s+\d', obj):
                 n += 1
-            elif any(float(v) < 0.999 for v in _ALPHA_RE.findall(_strip_pdf_strings(obj))
+            elif any(float(v) < 0.999 for v in _ALPHA_RE.findall(obj)
                      if v.count('.') <= 1 and v != '.'):
                 n += 1
     return n
@@ -7922,7 +7999,7 @@ def press_check(path, colour=False):
                 bad_box.append(page.number + 1)
         for xref in range(1, doc.xref_length()):
             try:
-                obj = doc.xref_object(xref, compressed=True) or ''
+                obj = _pdf_obj(doc, xref)
             except Exception:
                 continue
             if '/Image' in obj and '/DeviceRGB' in obj:
@@ -8636,10 +8713,13 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
     fn_cites = _note_cites(manuscript['chapters']) if foot_notes else {}
     fn_flow = _footnote_flowables(manuscript['chapters'], preset, fonts, st)         if foot_notes else {}
 
+    cover_flags = {}
+
     def _make_doc(path):
         doc = BookDoc(path, preset, meta, head_font, cover=cover,
                       bleed=BLEED_IN * inch if bleed_on else 0,
                       title=meta.get('title', ''), author=meta.get('author', ''))
+        doc._cover_flags = cover_flags
         doc._fn_reserve, doc._fn_assign, doc._fn_flow = fn_reserve, fn_assign, fn_flow
         doc._fn_cites = fn_cites
         if press:
@@ -8861,6 +8941,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         'colour':         colour,              # a colour interior's press PDF (#75b)
         'screen':         bool(screen),
         'has_cover':      cover is not None,
+        'cover_overflow': bool(cover_flags.get('over')),
         'bleed':          bleed_on,
         # figures asking for the paper's edge in a print book without bleed,
         # set inside the margins instead
@@ -8905,7 +8986,8 @@ def pages_to_edge(ms, meta, preset):
     out = []
     for name in page_blocks(ms):
         d = wrap_design.find_page(meta.get('page_designs') or [], name)
-        if d is not None and name not in out                 and wrap_design.reaches_edge(d, wrap_design.design_geometry(d, tw, th)):
+        if d is not None and name not in out and wrap_design.reaches_edge(
+                d, wrap_design.design_geometry(d, tw, th)):
             out.append(name)
     return out
 
