@@ -6572,6 +6572,32 @@ def _drop_unclaimed(pid, names):
         _drop_files([n for n in names if os.path.normcase(n) not in keep])
 
 
+def _has_content(text):
+    """Whether a manuscript holds anything the book would print."""
+    try:
+        return bool(manuscript.parse_markdown(text, smartquotes=False)['chapters'])
+    except Exception:
+        return bool((text or '').strip())
+
+
+def _unplaced_pages(old_text, new_text):
+    """The designs `old_text` places on pages and `new_text` doesn't (each as
+    often as it was placed), in the old order."""
+    def pages(text):
+        try:
+            return [it['src'] for it in page_plan.split(text) if it['kind'] == 'page']
+        except Exception:
+            return []
+    left = pages(new_text)
+    gone = []
+    for src in pages(old_text):
+        if src in left:
+            left.remove(src)
+        else:
+            gone.append(src)
+    return gone
+
+
 EDIT_CHOICES = {
     'format':        (('pdf', 'epub', 'both'), 'pdf'),
     'front_matter':  (('full', 'title', 'copyright', 'none'), 'full'),
@@ -6599,6 +6625,7 @@ def project_edit(pid):
         took = set()           # file keys this request replaced (maybe under the same name)
         fresh = []             # files this request wrote, dropped if the book isn't saved
         saved = False
+        notices = []           # said once the book is saved (bug hunt 50.2, 50.10)
 
         # A manuscript upload is snapshotted, written and committed under the
         # manuscript lock: an editor save landing meanwhile (a Word book's
@@ -6616,6 +6643,7 @@ def project_edit(pid):
                 ext = _upload_ext(up)
                 data = _read_manuscript_upload(up, ext) if ext in MANUSCRIPT_EXTS else b''
                 why = ''
+                new_text = None        # the new manuscript as the book will read it
                 if ext not in MANUSCRIPT_EXTS:
                     why = "isn't a manuscript - use a .docx, .md or .txt file"
                 elif data is None:
@@ -6626,8 +6654,13 @@ def project_edit(pid):
                         f.write(data)
                     try:
                         # named as the book's own import will name them
-                        if not manuscript.import_docx(tmp, stem=pid).strip():
-                            why = 'has no text in it'
+                        rep = {}
+                        new_text = manuscript.import_docx(tmp, report=rep, stem=pid)
+                        # what the import couldn't keep is said, not hidden
+                        # behind "Project updated" (bug hunt 50.10)
+                        lost = manuscript.import_summary(rep)[1]
+                        if lost:
+                            notices.append(f'From the new Word manuscript: {lost}.')
                     except Exception:
                         why = "couldn't be read as a Word document"
                     finally:
@@ -6638,6 +6671,12 @@ def project_edit(pid):
                     if not text.strip():
                         why = 'is empty'
                     data = text.encode('utf-8')
+                    new_text = text
+                # nothing the book would print: a Word file of one empty
+                # Heading 1 imports as a bare `#`, and replaced a real draft
+                # (bug hunt 50.3)
+                if not why and new_text is not None and not _has_content(new_text):
+                    why = ('has no text in it' if ext == '.docx' else 'is empty')
                 if why:
                     problems.append(f'The manuscript was not replaced: “{up.filename}” {why}.')
                 else:
@@ -6645,9 +6684,19 @@ def project_edit(pid):
                     # the draft about to be replaced is the one most worth keeping —
                     # an upload here overwrites work that may exist nowhere else.
                     # The book as it is now: a save may have moved it to a new file
-                    snapshot_manuscript(pid, _project_manuscript_text(load_project(pid),
-                                                                      report_import=False),
-                                        reason='replaced', force=True)
+                    old_text = _project_manuscript_text(load_project(pid),
+                                                        report_import=False)
+                    snapshot_manuscript(pid, old_text, reason='replaced', force=True)
+                    # designed pages placed in the old draft and not in the new
+                    # one leave the book, unsaid (bug hunt 50.2)
+                    gone = _unplaced_pages(old_text, new_text or '')
+                    if gone:
+                        notices.append(
+                            'The new manuscript doesn’t place '
+                            + ('this designed page' if len(gone) == 1 else
+                               f'these {len(gone)} designed pages')
+                            + ' the old one did: ' + ', '.join(f'“{g}”' for g in gone)
+                            + '. Place them again in Page Plan; the old draft is in History.')
                     proj['manuscript_file'] = _replace_file(
                         pid, data, pid + ext, proj.get('manuscript_file', ''), stale, fresh,
                         avoid=(load_project(pid).get('manuscript_file'),))
@@ -6778,9 +6827,13 @@ def project_edit(pid):
         if problems:
             for msg in problems:
                 flash(msg)
+            for msg in notices:
+                flash(msg)
             flash('Everything else was saved.')
             return redirect(url_for('project_edit', pid=pid))
         flash('Project updated.')
+        for msg in notices:
+            flash(msg)
         # saved on the way to the writing page or the Wrap designer: go on there
         # (only to a page of this app)
         nxt = form.get('next', '')
