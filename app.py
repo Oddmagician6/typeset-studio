@@ -4288,7 +4288,15 @@ def _render_wrap_front(design, dims, path):
 
 
 def _design_too_big(els):
-    """Why a design is past what may be saved, or ''."""
+    """Why a design is past what may be saved, or ''. (Also one whose element
+    holds a size, place or opacity that isn't a number: saved, it printed the
+    whole page as a "missing page design" stand-in - bug hunt 48.5.)"""
+    for el in els:
+        bad = wrap_design.bad_numbers(el)
+        if bad:
+            what = el.get('label') or el.get('id') or el.get('type') or 'an element'
+            return (f'The design was not saved: its layer "{what}" has a {bad[0]} that '
+                    'isn’t a number.')
     if len(els) > wrap_design.MAX_ELEMENTS:
         return (f'The design was not saved: it has {len(els)} elements, and a design can '
                 f'have at most {wrap_design.MAX_ELEMENTS}. Delete some and save again.')

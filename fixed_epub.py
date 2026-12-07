@@ -309,7 +309,8 @@ def words_html(design, g, fonts, shift_x=0.0, page_w=None):
     texts = []
     for z, el in enumerate(design.get('elements', []), start=1):
         if not isinstance(el, dict) or el.get('type') != 'text' or el.get('hidden') \
-                or el.get('font') not in fonts or not str(el.get('text', '')):
+                or el.get('font') not in fonts or not str(el.get('text', '')) \
+                or W.bad_numbers(el):            # left off the picture too (48.5)
             continue
         x, y, w, _ = W.el_rect(g, el)
         texts.append((round(y, 3), round(x, 3), z, el))
@@ -346,8 +347,8 @@ def words_html(design, g, fonts, shift_x=0.0, page_w=None):
                  f'color:{el.get("color") or "#000000"}']
         if el.get('tracking'):
             style.append(f'letter-spacing:{_num(float(el["tracking"]) * k)}px')
-        if float(el.get('opacity', 1.0)) < 1.0:
-            style.append(f'opacity:{float(el["opacity"]):.3f}')
+        if W.alpha_of(el) < 1.0:
+            style.append(f'opacity:{W.alpha_of(el):.3f}')
         if el.get('rotate') == 90:
             style.append('transform:rotate(90deg);transform-origin:0 0')
         # a space between the placed pieces: unseen (it collapses), but the

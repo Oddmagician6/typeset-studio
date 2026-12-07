@@ -3205,13 +3205,18 @@ class ColumnRun(Flowable):
     def _lone_heading_ok(self):
         return getattr(self, '_postponed', 0)       # set by the document
 
-    def _layout(self, canv, aW, H):
+    def _layout(self, canv, aW, H, full=None):
+        """`full`: the real column height, when `H` is a balancing trial."""
         cw = (aW - self._gap) / 2.0
         queue, cols = list(self._content), []
         for i in range(2):
             placed, used, queue = self._fill(canv, queue, cw, H)
-            if not placed and queue and isinstance(queue[0], _Kept) and i == 0:
-                # too tall to keep together: let its parts go their own way
+            if (not placed and queue and isinstance(queue[0], _Kept) and i == 0
+                    and (full is None or queue[0].wrapOn(canv, cw, 0xfffffff)[1]
+                         > full + _COL_EPS)):
+                # too tall to keep together: let its parts go their own way -
+                # too tall for the column, not for a balancing trial's short
+                # one, which parted a figure from its caption (bug hunt 48.6)
                 queue[0:1] = queue[0]._content
                 placed, used, queue = self._fill(canv, queue, cw, H)
             cols.append((placed, used))
@@ -3230,14 +3235,14 @@ class ColumnRun(Flowable):
             lo, hi, best = 0.0, max(c[1] for c in cols), None
             for _ in range(14):
                 mid = (lo + hi) / 2.0
-                c2, r2 = self._layout(canv, aW, mid)
+                c2, r2 = self._layout(canv, aW, mid, full=aH)
                 if r2:
                     lo = mid
                 else:
                     hi, best = mid, mid
                 if hi - lo < 0.5:
                     break
-            cols, rest = self._layout(canv, aW, best if best is not None else aH)
+            cols, rest = self._layout(canv, aW, best if best is not None else aH, full=aH)
             if rest:                                   # never trade words for balance
                 cols, rest = self._layout(canv, aW, aH)
         self._memo = (key, (cols, rest))
@@ -3451,6 +3456,10 @@ class FnProbe(Flowable):
     on — which is where a chapter's first paragraph is, split or not.
     """
     _ZEROSIZE = True      # so a container (a column run) still draws it
+    # a column never ends on it: alone at a column's foot, it reported the
+    # page before the paragraph that moved on whole, and the note printed a
+    # page early (bug hunt 48.4)
+    _ts_heads = True
 
     def __init__(self, sink, chapter_idx, numbers):
         super().__init__()
@@ -7239,7 +7248,7 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
         if ch_part_num is not None and ch_part_num != current_part_num:
             if c['start'] == 'recto' and rhs:
                 story.append(RectoBreak())
-            elif need_break:
+            elif need_break and _page_open(story):
                 story.append(PageBreak())
             story.append(BlankMarker())   # suppress folio/running-head on divider
             heads = []
@@ -7273,9 +7282,12 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
             need_break = True
 
         # --- chapter break ---
+        # only a page with something on it: a chapter ending in a full-page
+        # figure has broken already, and a second break left an empty page
+        # with a running head and folio before the next chapter (48.3)
         if c['start'] == 'recto' and rhs:
             story.append(RectoBreak())
-        elif need_break:
+        elif need_break and _page_open(story):
             story.append(PageBreak())
         need_break = True
 
@@ -7397,14 +7409,27 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
                 # drop cap takes no markup: the chapter's own opening stands in)
                 val = _after_first_word(_pos_tag(idx, bi), val)
             if ncols == 2 and kind == 'doc_block' and _spans(block):
-                _flush_run()
                 blk_meta = block[2] if len(block) > 2 else {}
+                # a heading that ends the run heads the spanning block: it
+                # goes over with it, in a run of its own. Left as the run's
+                # last line, no column saw what followed it, and it could end
+                # the page alone (bug hunt 48.7). Not before a block that takes
+                # a page of its own, which breaks before it anyway.
+                lead = []
+                if not (blk_meta.get('_type') == 'page'
+                        or (blk_meta.get('_type') == 'figure' and figure_full(blk_meta))):
+                    while story and isinstance(story[-1], Flowable) and _heads(story[-1]):
+                        lead.insert(0, story.pop())
+                _flush_run()
                 flows = _render_doc_block(val, preset, fonts, st, page_w,
                                           hyph=hyph, block_meta=blk_meta)
                 for fl in flows:
                     if isinstance(fl, BleedPlate):
                         fl.fn_ch = idx      # in two columns too (45.2)
-                page_story.extend(_pos_flows(flows, idx, bi))
+                flows = _pos_flows(flows, idx, bi)
+                if lead:
+                    flows = [KeepTogether([_column_run(lead, preset)] + list(flows))]
+                page_story.extend(flows)
                 flush_next = True
                 continue
             if kind == 'scene':
