@@ -116,7 +116,7 @@ print()
 tpl = A.load_cover_template('photo-dusk')
 calls = []
 orig = engine._draw_image_cover
-engine._draw_image_cover = lambda canv, path, x, y, w, h: calls.append((x, y, w, h))
+engine._draw_image_cover = lambda canv, path, x, y, w, h, trim=None: calls.append((x, y, w, h))
 try:
     from reportlab.pdfgen import canvas as _canvas
     c = _canvas.Canvas(os.path.join(tmp, 'page.pdf'), pagesize=(432, 648))

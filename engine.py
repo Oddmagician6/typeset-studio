@@ -180,6 +180,11 @@ def _tracked_centre(canv, cx, y, text, font, size, tracking=0.0):
     if bounds:
         half = min(cx - bounds[0], bounds[1] - cx)
         size, tracking = _front_fit(cx - half, cx + half, text, font, size, tracking)
+        if _line_w(text, font, size, tracking) > 2 * half > 0:
+            # still too wide at the smallest size: what fits is drawn and the
+            # wrap told, or the line ran across the spine (bug hunt 46.5)
+            text = _break_overlong([text], font, size, 2 * half, tracking)[0].rstrip()
+            _FRONT.over = True
     w = stringWidth(text, font, size) + tracking * max(len(text) - 1, 0)
     to = canv.beginText(cx - w / 2.0, y)
     to.setFont(font, size)
@@ -203,6 +208,11 @@ def _fit_line(text, font, size, max_w, tracking=0.0, min_size=5.0):
     if width(nsz, ntr) > max_w:
         ntr = 0.0
     return nsz, ntr
+
+
+def _line_w(text, font, size, tracking=0.0):
+    """A line's set width with its letterspacing."""
+    return stringWidth(text, font, size) + tracking * max(len(text) - 1, 0)
 
 
 def _break_overlong(lines, font, size, max_w, tracking=0.0):
@@ -693,20 +703,32 @@ def _sized(path, w, h):
         return src
 
 
-def _draw_image_cover(canv, path, x0, y0, w, h):
+def _draw_image_cover(canv, path, x0, y0, w, h, trim=None):
     """Draw an image cover-fit (fill then crop) into (x0,y0,w,h), clipped to the rect.
-    Shared by the full-bleed background and the postcard family's inset panel."""
+    Shared by the full-bleed background and the postcard family's inset panel.
+
+    `trim` (x, y, w, h) is the visible panel inside a printed rectangle that
+    runs further on one side than the other (a case's turn-in is on the
+    fore-edge only): the art is centred on the panel, not the print, and grown
+    just enough to still cover the print, so it doesn't drift toward the fold."""
     try:
         from reportlab.lib.utils import ImageReader
         ir = ImageReader(_upright(path))
         iw, ih = ir.getSize()
-        scale = max(w / iw, h / ih) if iw and ih else 1.0
+        if trim:
+            cx, cy = trim[0] + trim[2] / 2.0, trim[1] + trim[3] / 2.0
+        else:
+            cx, cy = x0 + w / 2.0, y0 + h / 2.0
+        # the half-extents round the centre the art has to reach
+        hw = max(cx - x0, x0 + w - cx, 0.0)
+        hh = max(cy - y0, y0 + h - cy, 0.0)
+        scale = max(2 * hw / iw, 2 * hh / ih) if iw and ih else 1.0
         dw, dh = iw * scale, ih * scale                  # cover-fit: fill then crop
         canv.saveState()
         p = canv.beginPath()
         p.rect(x0, y0, w, h)
         canv.clipPath(p, stroke=0, fill=0)
-        canv.drawImage(ir, x0 + (w - dw) / 2.0, y0 + (h - dh) / 2.0,
+        canv.drawImage(ir, cx - dw / 2.0, cy - dh / 2.0,
                        width=dw, height=dh, mask='auto')
         canv.restoreState()
     except Exception:
@@ -864,7 +886,7 @@ def _paint_image_front(canv, cf, meta, x0, y0, w, h, trim):
     off-centre. The art itself runs to the outer edge, because anything short
     of that prints a white sliver when the trim wanders.
     """
-    _draw_image_cover(canv, _front_art(meta), x0, y0, w, h)
+    _draw_image_cover(canv, _front_art(meta), x0, y0, w, h, trim=trim)
     if not meta.get('cover_overlay'):
         return
     tx, ty, tw, th = trim
@@ -903,7 +925,8 @@ def _paint_background(canv, tpl, x0, y0, w, h, bleed=None):
     if isinstance(img, str) and img.strip():
         path = _cover_asset_path(img.strip())
         if path and os.path.exists(path):
-            _draw_image_cover(canv, path, bx, by, bw, bh)
+            _draw_image_cover(canv, path, bx, by, bw, bh,
+                              trim=(x0, y0, w, h) if bleed else None)
     vig = _num(bg.get('vignette', 0))
     if vig > 0:
         _paint_vignette(canv, x0, y0, w, h, min(vig, 1.0), bleed)
@@ -1016,6 +1039,10 @@ def _paint_emblems(canv, tpl, x0, y0, w, h):
             iw, ih = ir.getSize()
             tw = max(_num(em.get('w', 0.7), 0.7), 0.1) * inch
             th = tw * (ih / iw) if iw else tw
+            # no larger than the panel inside its margins: an 8" emblem in a
+            # corner slot painted across the spine onto the back (bug hunt 46.8)
+            k = min(1.0, max(w - 2 * margin, 1.0) / tw, max(h - 2 * margin, 1.0) / th)
+            tw, th = tw * k, th * k
             fx, fy = _slot_xy(em.get('slot'), x0, y0, w, h, tw, th, margin)
             canv.drawImage(ir, fx, fy, width=tw, height=th,
                            preserveAspectRatio=True, mask='auto')
@@ -1181,10 +1208,30 @@ def _paint_cover_panel(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
                               ew, ep.get('tracking', 0.2))
         canv.setFillColor(_pal_color(tpl, ep.get('color', 'muted')))
         yy = yat(lay.get('epigraph', ep.get('top', 0.375)))
+        # the lowest baseline the epigraph may take: clear of the series line
+        # and the imprint below it and inside the safe zone - every line was
+        # drawn, through the footer and off the sheet (bug hunt 46.9)
+        esz, elead = ep.get('size', 10.5), ep.get('leading', 15)
+        efloor = y0 + WRAP_SAFE * inch
+        if coll and yat(cc.get('bottom', 0.115)) < yy:
+            efloor = max(efloor, _floor_above(yat(cc.get('bottom', 0.115)), cf['serif'],
+                                              cc.get('size', 12.5) * 0.82))
+        st0 = tpl.get('studio', {})
+        if (meta.get('cover_studio') or meta.get('publisher') or '').strip() \
+                and yat(st0.get('y', 0.088)) < yy:
+            efloor = max(efloor, _floor_above(yat(st0.get('y', 0.088)), cf['serif'],
+                                              st0.get('size', 8.5)))
+        efloor += _depth(cf['italic'], esz)[1]
+        while esz > 7 and yy - (len(lines) - 1) * elead < efloor:
+            esz -= 0.5
+            elead = ep.get('leading', 15) * esz / ep.get('size', 10.5)
+            lines = _wrap_tracked(epi, cf['italic'], esz, ew, ep.get('tracking', 0.2))
         for ln in lines:
-            _tracked_centre(canv, cx, yy, ln, cf['italic'],
-                            ep.get('size', 10.5), ep.get('tracking', 0.2))
-            yy -= ep.get('leading', 15)
+            if yy < efloor - 0.01:
+                _FRONT.over = True
+                break
+            _tracked_centre(canv, cx, yy, ln, cf['italic'], esz, ep.get('tracking', 0.2))
+            yy -= elead
 
     # collection (bottom) + studio footer
     if coll:
@@ -1354,6 +1401,9 @@ def _tracked_left(canv, x, y, text, font, size, tracking=0.0):
     bounds = getattr(_FRONT, 'bounds', None)
     if bounds:
         size, tracking = _front_fit(x, bounds[1], text, font, size, tracking)
+        if _line_w(text, font, size, tracking) > bounds[1] - x > 0:
+            text = _break_overlong([text], font, size, bounds[1] - x, tracking)[0].rstrip()
+            _FRONT.over = True
     to = canv.beginText(x, y)
     to.setFont(font, size)
     to.setCharSpace(tracking)
@@ -1959,10 +2009,13 @@ def _paint_cover_front(canv, tpl, cf, meta, x0, y0, w, h, bleed=None):
     fn = _COVER_DESIGNS.get(tpl.get('design') or 'classic-frame', _paint_cover_panel)
     safe = 0.125 * inch
     _FRONT.bounds = (x0 + safe, x0 + w - safe)
+    _FRONT.over = False
     try:
         fn(canv, tpl, cf, meta, x0, y0, w, h, bleed=bleed)
     finally:
         _FRONT.bounds = None
+    # True when a painter had to leave copy off the panel
+    return _FRONT.over
 
 
 # the back-cover photo's printed size, set where it is drawn, for the wrap's
@@ -1993,8 +2046,15 @@ def _paint_back_panel(canv, tpl, cf, meta, x0, y0, w, h):
     if coll:
         canv.setFillColor(_pal_color(tpl, cc.get('color', 'gold')))
         _source(canv, 'label', coll)
-        _tracked_centre(canv, cx, yat(0.86), coll,
-                        cf['serif'], cc.get('size', 12.5) * 0.85, cc.get('tracking', 3.4))
+        # one centred line inside the frame: drawn at its template size it ran
+        # across the spine fold (bug hunt 46.5); what still can't fit is flagged
+        cw = (bx1 - bx0) - 2 * gap
+        csz, ctr = _fit_line(cover_clean(coll), cf['serif'], cc.get('size', 12.5) * 0.85,
+                             cw, cc.get('tracking', 3.4))
+        if _line_w(cover_clean(coll), cf['serif'], csz, ctr) > cw:
+            overflow = True
+            coll = _break_overlong([cover_clean(coll)], cf['serif'], csz, cw, ctr)[0]
+        _tracked_centre(canv, cx, yat(0.86), coll, cf['serif'], csz, ctr)
         _source(canv)
 
     # where the photo goes, worked out before the blurb is laid out: it is
@@ -2136,9 +2196,16 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
         title = _up(meta.get('title') or '')
         if title:
             canv.setFillColor(_pal_color(tpl, tpl.get('title', {}).get('color', 'gold')))
-            for ln in _wrap_tracked(title, cf['display'], 13, colw, 1.2):
-                _tracked_centre(canv, cx, top, ln, cf['display'], 13, 1.2)
-                top -= 17
+            # a word wider than the flap kept its line and spilled over both
+            # folds (bug hunt 46.6): it steps down to 9 pt, then breaks
+            tsz = 13.0
+            lines = _wrap_tracked(title, cf['display'], tsz, colw, 1.2)
+            while tsz > 9 and any(_line_w(ln, cf['display'], tsz, 1.2) > colw for ln in lines):
+                tsz -= 1
+                lines = _wrap_tracked(title, cf['display'], tsz, colw, 1.2)
+            for ln in _break_overlong(lines, cf['display'], tsz, colw, 1.2):
+                _tracked_centre(canv, cx, top, ln, cf['display'], tsz, 1.2)
+                top -= tsz + 4
             top -= 10
         body = ((meta.get('cover_jacket_blurb') or '').strip()
                 or (meta.get('cover_blurb') or '').strip())
@@ -2157,6 +2224,12 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
                 iw, ih = ir.getSize()
                 tw = min(max(meta.get('cover_back_image_w', 1.5), 0.25) * inch, colw)
                 thh = tw * (ih / iw) if iw else tw
+                # a tall picture is fitted by its height as well, above the
+                # imprint (bug hunt 46.7): fitted by width only it ran off the sheet
+                has_studio = bool(_up(meta.get('cover_studio') or meta.get('publisher') or ''))
+                room = top - (y0 + (0.55 * inch + 12 if has_studio else 0.4 * inch))
+                if thh > room > 0:
+                    tw, thh = tw * room / thh, room
                 canv.drawImage(ir, cx - tw / 2.0, top - thh, width=tw, height=thh,
                                preserveAspectRatio=True, mask='auto')
                 _BACK_IMG.size = (tw / inch, thh / inch)
@@ -2391,8 +2464,11 @@ def build_cover_wrap(tpl, cf, meta, dims, out_path, guides=False, canv=None):
         _paint_image_front(c, cf, meta, *front_bleed, (front_x, edge, pw, ph))
     else:
         _paint_background(c, tpl, front_x, edge, pw, ph, bleed=front_bleed)
-        _paint_cover_front(c, tpl, cf, meta, front_x, edge, pw, ph, bleed=front_bleed)
+        front_over = _paint_cover_front(c, tpl, cf, meta, front_x, edge, pw, ph,
+                                        bleed=front_bleed)
     overflow = ['back cover'] if back_over else []
+    if not art and front_over:
+        overflow.append('front cover')
     if flap:
         if _paint_flap(c, tpl, cf, meta, edge, edge, flap, ph, 'back'):
             overflow.append('back flap')
@@ -3129,13 +3205,18 @@ class ColumnRun(Flowable):
     def _lone_heading_ok(self):
         return getattr(self, '_postponed', 0)       # set by the document
 
-    def _layout(self, canv, aW, H):
+    def _layout(self, canv, aW, H, full=None):
+        """`full`: the real column height, when `H` is a balancing trial."""
         cw = (aW - self._gap) / 2.0
         queue, cols = list(self._content), []
         for i in range(2):
             placed, used, queue = self._fill(canv, queue, cw, H)
-            if not placed and queue and isinstance(queue[0], _Kept) and i == 0:
-                # too tall to keep together: let its parts go their own way
+            if (not placed and queue and isinstance(queue[0], _Kept) and i == 0
+                    and (full is None or queue[0].wrapOn(canv, cw, 0xfffffff)[1]
+                         > full + _COL_EPS)):
+                # too tall to keep together: let its parts go their own way -
+                # too tall for the column, not for a balancing trial's short
+                # one, which parted a figure from its caption (bug hunt 48.6)
                 queue[0:1] = queue[0]._content
                 placed, used, queue = self._fill(canv, queue, cw, H)
             cols.append((placed, used))
@@ -3154,14 +3235,14 @@ class ColumnRun(Flowable):
             lo, hi, best = 0.0, max(c[1] for c in cols), None
             for _ in range(14):
                 mid = (lo + hi) / 2.0
-                c2, r2 = self._layout(canv, aW, mid)
+                c2, r2 = self._layout(canv, aW, mid, full=aH)
                 if r2:
                     lo = mid
                 else:
                     hi, best = mid, mid
                 if hi - lo < 0.5:
                     break
-            cols, rest = self._layout(canv, aW, best if best is not None else aH)
+            cols, rest = self._layout(canv, aW, best if best is not None else aH, full=aH)
             if rest:                                   # never trade words for balance
                 cols, rest = self._layout(canv, aW, aH)
         self._memo = (key, (cols, rest))
@@ -3375,6 +3456,10 @@ class FnProbe(Flowable):
     on — which is where a chapter's first paragraph is, split or not.
     """
     _ZEROSIZE = True      # so a container (a column run) still draws it
+    # a column never ends on it: alone at a column's foot, it reported the
+    # page before the paragraph that moved on whole, and the note printed a
+    # page early (bug hunt 48.4)
+    _ts_heads = True
 
     def __init__(self, sink, chapter_idx, numbers):
         super().__init__()
@@ -3809,7 +3894,9 @@ class BookDoc(BaseDocTemplate):
 
     def _paint_background(self, canv, bg):
         """The style's page background over this page and its bleed."""
-        paint_background(canv, bg, *self._bleed_rect(canv.getPageNumber()))
+        b = self._bleed
+        paint_background(canv, bg, *self._bleed_rect(canv.getPageNumber()),
+                         cover=(-b, -b, self._pw + 2 * b, self._ph + 2 * b))
 
     def handle_flowable(self, flowables):
         f = flowables[0]
@@ -4993,8 +5080,10 @@ class BleedPlate(Flowable):
         # set it (41.4)
         keys = [k for k in keys if k not in doc._fn_drawn]
         for k in keys:
-            keys += [c for c in doc._fn_cites.get(k, ()) if c not in keys
-                     and c not in doc._fn_drawn]
+            # one at a time: a note citing [^b] twice added b twice (45.1)
+            for c in doc._fn_cites.get(k, ()):
+                if c not in keys and c not in doc._fn_drawn:
+                    keys.append(c)
         for k in keys:
             doc._plated.setdefault(k, doc.page)
         return [(k, doc._fn_flow[k]) for k in keys if k in doc._fn_flow]
@@ -5203,6 +5292,29 @@ def _render_figure_block(block_paras, attrs, preset, fonts, st, avail_w):
         return [SideBreak('any'), img] + caption + [PageBreak()]
     # image and caption must not be separated by a page break
     return [Spacer(1, space), KeepTogether([img] + caption), Spacer(1, space)]
+
+
+def generated_heads(ms, preset):
+    """[(chapter position, words)] for what the PDF prints in the body that the
+    manuscript doesn't write: an untitled chapter's number on its opener page
+    ("Chapter 1"), an untitled part's divider ("Part 2"). A page plan or
+    page-by-page ebook that counts only the manuscript's pages is a page out
+    from there (bug hunt 47.5)."""
+    # a style that doesn't say (a bare stand-in) makes nothing up
+    c = (preset or {}).get('chapter') or {'show_number': False}
+    pd = (preset or {}).get('part_divider') or {'show_number': False}
+    chapters = (ms or {}).get('chapters') or []
+    nums = _ms_numbers(chapters)
+    out, part = [], None
+    for i, ch in enumerate(chapters):
+        p = ch.get('part')
+        if p and p is not part:
+            part = p
+            if not p.get('title') and pd.get('show_number', True):
+                out.append((i, _num_label(pd.get('number_format', 'Part {n}'), p['number'])))
+        if not ch.get('title') and c.get('show_number', True) and nums[i] is not None:
+            out.append((i, _num_label(c.get('number_format', 'Chapter {n}'), nums[i])))
+    return out
 
 
 def chapter_art_src(preset):
@@ -5500,6 +5612,10 @@ def _table_widths(measured, attrs, target_w, size, pad):
             shares = []
         if shares and all(math.isfinite(v) for v in shares):
             shares = (shares + [shares[-1]] * cols)[:cols]
+            # scaled to the largest first: `1e308,1e308` sums to inf
+            # (bug hunt 45.8)
+            top = max(shares)
+            shares = [v / top for v in shares] if top > 0 else shares
         if shares and sum(shares) > 0 and all(math.isfinite(v) for v in shares):
             return _floor_widths([target_w * s / sum(shares) for s in shares],
                                  target_w, pad + size)
@@ -7132,7 +7248,7 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
         if ch_part_num is not None and ch_part_num != current_part_num:
             if c['start'] == 'recto' and rhs:
                 story.append(RectoBreak())
-            elif need_break:
+            elif need_break and _page_open(story):
                 story.append(PageBreak())
             story.append(BlankMarker())   # suppress folio/running-head on divider
             heads = []
@@ -7166,9 +7282,12 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
             need_break = True
 
         # --- chapter break ---
+        # only a page with something on it: a chapter ending in a full-page
+        # figure has broken already, and a second break left an empty page
+        # with a running head and folio before the next chapter (48.3)
         if c['start'] == 'recto' and rhs:
             story.append(RectoBreak())
-        elif need_break:
+        elif need_break and _page_open(story):
             story.append(PageBreak())
         need_break = True
 
@@ -7290,11 +7409,27 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
                 # drop cap takes no markup: the chapter's own opening stands in)
                 val = _after_first_word(_pos_tag(idx, bi), val)
             if ncols == 2 and kind == 'doc_block' and _spans(block):
-                _flush_run()
                 blk_meta = block[2] if len(block) > 2 else {}
-                page_story.extend(_pos_flows(
-                    _render_doc_block(val, preset, fonts, st, page_w,
-                                      hyph=hyph, block_meta=blk_meta), idx, bi))
+                # a heading that ends the run heads the spanning block: it
+                # goes over with it, in a run of its own. Left as the run's
+                # last line, no column saw what followed it, and it could end
+                # the page alone (bug hunt 48.7). Not before a block that takes
+                # a page of its own, which breaks before it anyway.
+                lead = []
+                if not (blk_meta.get('_type') == 'page'
+                        or (blk_meta.get('_type') == 'figure' and figure_full(blk_meta))):
+                    while story and isinstance(story[-1], Flowable) and _heads(story[-1]):
+                        lead.insert(0, story.pop())
+                _flush_run()
+                flows = _render_doc_block(val, preset, fonts, st, page_w,
+                                          hyph=hyph, block_meta=blk_meta)
+                for fl in flows:
+                    if isinstance(fl, BleedPlate):
+                        fl.fn_ch = idx      # in two columns too (45.2)
+                flows = _pos_flows(flows, idx, bi)
+                if lead:
+                    flows = [KeepTogether([_column_run(lead, preset)] + list(flows))]
+                page_story.extend(flows)
                 flush_next = True
                 continue
             if kind == 'scene':
@@ -7454,6 +7589,11 @@ def _build_toc(entries, body_start, avail_w, preset, fonts, st):
                 part['number'])), toc_pt))
             last_part = part
 
+        if not e.get('title') and not e.get('label'):
+            # no title and no number: a part's own pages before its first
+            # chapter (bug hunt 47.2) - the part line stands for them
+            continue
+
         # Chapter line with dot leaders
         # the opener's own label: an untitled chapter after an unnumbered
         # prologue is Chapter 1 here too, not its position in the book
@@ -7525,7 +7665,8 @@ def _note_cites(chapters):
     out = {}
     for i, ch in enumerate(chapters, start=1):
         for note in ch.get('notes') or []:
-            cited = [(i, int(m.group(1))) for m in _NOTE_MARK_RE.finditer(note.get('text') or '')]
+            cited = list(dict.fromkeys(
+                (i, int(m.group(1))) for m in _NOTE_MARK_RE.finditer(note.get('text') or '')))
             if cited:
                 out[(i, note['n'])] = cited
     return out
@@ -7657,10 +7798,37 @@ def rgb_usage(path):
                 continue
             if '/Image' in obj and '/DeviceRGB' in obj:
                 imgs += 1
+            elif '/ShadingType' in obj and '/DeviceRGB' in obj:
+                # a gradient paints in its own colour space, with no rg/RG
+                # in the page's contents (bug hunt 47.3)
+                ops += 1
     return ops, imgs
 
 
 _ALPHA_RE = re.compile(r'/(?:ca|CA)\s+([0-9.]+)')
+
+
+def _strip_pdf_strings(obj):
+    """A PDF object's source without its literal `(...)` strings, which may
+    nest balanced parentheses and escape any character with a backslash. A title
+    such as `PDF Reference /ca 0.5` is text, not an opacity (bug hunt 45.11)."""
+    out, depth, i = [], 0, 0
+    while i < len(obj):
+        c = obj[i]
+        if depth:
+            if c == '\\':
+                i += 1
+            elif c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+        elif c == '(':
+            depth = 1
+            out.append('()')
+        else:
+            out.append(c)
+        i += 1
+    return ''.join(out)
 
 
 def live_transparency(path):
@@ -7680,10 +7848,26 @@ def live_transparency(path):
                 continue
             if '/Image' in obj and re.search(r'/SMask\s+\d', obj):
                 n += 1
-            elif any(float(v) < 0.999 for v in _ALPHA_RE.findall(obj)
+            elif any(float(v) < 0.999 for v in _ALPHA_RE.findall(_strip_pdf_strings(obj))
                      if v.count('.') <= 1 and v != '.'):
                 n += 1
     return n
+
+
+def _pdf_box(doc, page, key):
+    """A page's own `key` box in PDF coordinates, or None."""
+    import fitz
+    kind, val = doc.xref_get_key(page.xref, key)
+    if kind == 'xref':                        # `/TrimBox 12 0 R`
+        val = doc.xref_object(int(val.split()[0]), compressed=True).strip()
+        kind = 'array' if val.startswith('[') else kind
+    if kind != 'array':
+        return None
+    try:
+        x0, y0, x1, y1 = (float(v) for v in val.strip('[] ').split())
+    except ValueError:
+        return None
+    return fitz.Rect(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
 
 
 def _box_in(inner, outer, tol=0.5):
@@ -7728,9 +7912,12 @@ def press_check(path, colour=False):
             if doc.xref_get_key(page.xref, 'TrimBox')[0] == 'null':
                 no_trim.append(page.number + 1)
                 continue
-            media, trim = page.mediabox, page.trimbox
-            bleed = (page.bleedbox if doc.xref_get_key(page.xref, 'BleedBox')[0] != 'null'
-                     else media)
+            # all three as written in the file: PyMuPDF gives the media box
+            # in PDF space but flips trim and bleed top-down, so a page whose
+            # origin isn't 0,0 failed a sound box (bug hunt 45.12)
+            media = page.mediabox
+            trim = _pdf_box(doc, page, 'TrimBox') or fitz.Rect()
+            bleed = _pdf_box(doc, page, 'BleedBox') or media
             if trim.is_empty or not _box_in(trim, bleed) or not _box_in(bleed, media):
                 bad_box.append(page.number + 1)
         for xref in range(1, doc.xref_length()):
@@ -7742,6 +7929,10 @@ def press_check(path, colour=False):
                 rgb_imgs += 1
             elif '/Image' in obj and '/DeviceCMYK' in obj:
                 cmyk_imgs += 1
+            elif '/ShadingType' in obj and '/DeviceRGB' in obj and not colour:
+                # a gradient paints in its own colour space, with no rg/RG in
+                # the page's contents: it passed as K-only (bug hunt 47.3)
+                rgb_ops += 1
             if '/SMask' in obj or '/ExtGState' in obj:
                 transparency = True
     trimbox = not no_trim and not bad_box
@@ -7928,11 +8119,16 @@ def _upright_cached(path):
     return _UPRIGHT_CACHE[key]
 
 
-def paint_background(canv, bg, x, y, pw, ph):
+def paint_background(canv, bg, x, y, pw, ph, cover=None):
     """A style's page background (`page_background`) over the rectangle
     (x, y, pw, ph): its colour, then its picture at its opacity, scaled to
     cover it (the page edge crops the overflow). The ebook's page art
     paints it too, so a page reads the same there as in print.
+
+    `cover` (x, y, w, h), when given, is the rectangle the picture is scaled
+    to cover and centred on instead: the trim with its bleed all round. A page
+    with bleed on its outer edge only centred the picture off the trim, and
+    the ebook (bleed both sides) cropped it 1/16" differently (bug hunt 47.7).
 
     Clipped to the rectangle: a spread's two pages are painted on one sheet,
     and the right page's picture spilled across the fold onto the left."""
@@ -7949,21 +8145,20 @@ def paint_background(canv, bg, x, y, pw, ph):
             # on its side and a PNG's clear pixels painted over the page
             # colour (bug hunt 35.5)
             ir, iw, ih = _upright_cached(bg['path'])
-            s = max(pw / iw, ph / ih)
+            cx, cy, cw, ch = cover or (x, y, pw, ph)
+            s = max(cw / iw, ch / ih)
             w, h = iw * s, ih * s
             canv.setFillAlpha(bg['opacity'])
             # drawn once into a form the pages share: ReportLab hashes every
             # pixel of a reader to find its image again, which on a long book
             # was a full-size picture hashed per page (bug hunt 37.7)
             form = 'tsbg%x_%d_%d' % (abs(hash((bg['path'], id(ir)))),
-                                     round(pw * 100), round(ph * 100))
+                                     round(w * 100), round(h * 100))
             if not canv.hasForm(form):
-                canv.beginForm(form, (pw - w) / 2, (ph - h) / 2,
-                               (pw + w) / 2, (ph + h) / 2)
-                canv.drawImage(ir, (pw - w) / 2, (ph - h) / 2,
-                               width=w, height=h, mask='auto')
+                canv.beginForm(form, 0, 0, w, h)
+                canv.drawImage(ir, 0, 0, width=w, height=h, mask='auto')
                 canv.endForm()
-            canv.translate(x, y)
+            canv.translate(cx + (cw - w) / 2, cy + (ch - h) / 2)
             canv.doForm(form)
         except Exception:
             pass        # an unreadable picture: the page colour alone
@@ -8679,7 +8874,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         # design for, and, in a print book without bleed, the ones placed
         # (each printed to the trim, so a cut that wanders shows white)
         'pages_missing':  pages_missing(manuscript, meta),
-        'pages_incomplete': pages_incomplete(manuscript, meta),
+        'pages_incomplete': pages_incomplete(manuscript, meta, preset.get('trim')),
         'pages_bleed_wanted': [] if (bleed_on or screen) else
                               pages_to_edge(manuscript, meta, preset),
         # a picture book (#75b-2): its own page-count check, and the spreads
@@ -8715,11 +8910,12 @@ def pages_to_edge(ms, meta, preset):
     return out
 
 
-def pages_incomplete(ms, meta):
+def pages_incomplete(ms, meta, trim=None):
     """[(design name, what, [names])] for each page design the book places that
     prints without part of itself: a text box whose font has left the library
     is skipped, a picture whose file has gone likewise. The design was there,
-    so the page passed - and printed without its text."""
+    so the page passed - and printed without its text. With the book's `trim`
+    ({'w', 'h'}), text that runs off the page is named too (bug hunt 47.4)."""
     import wrap_design
     out, seen = [], set()
     for name in page_blocks(ms):
@@ -8729,6 +8925,15 @@ def pages_incomplete(ms, meta):
         seen.add(name)
         for what, names in wrap_design.missing(d):
             out.append((name, what, names))
+        if trim:
+            try:
+                g = wrap_design.design_geometry(d, float(trim['w']), float(trim['h']))
+                off = wrap_design.text_off_page(d, g)
+            except Exception:
+                off = []
+            if off:
+                out.append((name, 'Text runs off the page, where it is cut - make it '
+                                  'smaller or shorter in the page designer', off))
     return out
 
 

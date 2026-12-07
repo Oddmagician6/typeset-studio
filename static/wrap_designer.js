@@ -1443,13 +1443,18 @@
     // the design on the page belongs to the book that last finished loading
     if (pid !== shownPid) { st.textContent = 'Still opening this book. Save again in a moment.'; return; }
     st.textContent = 'Saving…';
+    // what was sent: an edit made while the save is on its way stays unsaved,
+    // and an answer that comes back after another book was opened is ignored
+    var sent = JSON.stringify(design), book = currentBook;
     post('/wrap-designer/project/' + encodeURIComponent(pid) + '/save',
          {design: design, settings: settings(), use_as_cover: $('wd-use-cover').checked})
       .then(function (res) {
+        if (book !== currentBook) return;
         if (!res.ok) { st.textContent = res.error; return; }
-        savedJSON = JSON.stringify(design);
-        st.textContent = 'Saved ' + res.saved.replace('T', ' ') + (res.is_cover ? ' · the book’s cover' : '');
-      }).catch(function () { st.textContent = 'Not saved: no answer from the app.'; });
+        savedJSON = sent;
+        st.textContent = JSON.stringify(design) !== sent ? 'Unsaved changes'
+          : 'Saved ' + res.saved.replace('T', ' ') + (res.is_cover ? ' · the book’s cover' : '');
+      }).catch(function () { if (book === currentBook) st.textContent = 'Not saved: no answer from the app.'; });
   });
 
   // ---- server: geometry and the real PDF ------------------------------------------

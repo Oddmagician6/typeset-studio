@@ -636,14 +636,18 @@
           retailerSel.dispatchEvent(new Event('change'));      // its bleed, and its notes
         }
         if (pr.binding && bindingSel) { bindingSel.value = pr.binding; applyAllowances(); updateBinding(); }
-        setField('prev_title', pr.title);
+        setCopy('prev_title', pr.title);
         setCopy('prev_author', pr.author);
         setCopy('prev_studio', pr.publisher);
         if (pr.page_count){
           setField('wrap_pages', pr.page_count);
           note.textContent = 'Spine from last build: ' + pr.page_count + ' pages.';
         } else {
-          note.textContent = 'This book has no build yet — regenerate its PDF to get a page count.';
+          // not the last book's count: the spine would be sized for that book
+          var pagesEl = form.querySelector('[name=wrap_pages]');
+          if (pagesEl) pagesEl.value = pagesEl.defaultValue;
+          note.textContent = 'This book has no build yet, so the spine is for '
+            + (pagesEl ? pagesEl.value : 'a guessed number of') + ' pages — regenerate its PDF to get a page count.';
         }
         updateRetailerNote();
         render();   // refresh the front preview with the pulled title/author

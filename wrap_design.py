@@ -347,75 +347,118 @@ def draw_elements(c, design, g, H, live=None):
     form field on this page; without it a box only prints its look."""
     lines = {}
     for el in design.get('elements', []):
-        kind = el.get('type')
-        if el.get('hidden'):
+        if not isinstance(el, dict) or el.get('hidden'):
             continue
-        x, y, w, h = el_rect(g, el)
-        X, Ytop = x * inch, H - y * inch
+        # one element that can't be drawn (`opacity: "opaque"`) is left off on
+        # its own: it took the whole page - both halves of a spread - down to
+        # a "missing page design" stand-in (bug hunt 48.5). `missing` names it
+        if bad_numbers(el):
+            continue
         c.saveState()
-        alpha = float(el.get('opacity', 1.0))
-        c.setFillAlpha(alpha)
-        if kind in ('rect', 'ellipse') and w > 0 and h > 0:
-            # no colour at all is black, as shapes always were; '' or 'none' is no fill
-            fill = el['color'] if 'color' in el else (None if el.get('stroke') else '#000000')
-            fill = None if fill in ('', 'none') else fill
-            stroke = _stroke(c, el, alpha)
-            if fill:
-                c.setFillColor(HexColor(fill), alpha=alpha)
-            if fill or stroke:
-                if kind == 'rect':
-                    c.rect(X, Ytop - h * inch, w * inch, h * inch,
-                           stroke=1 if stroke else 0, fill=1 if fill else 0)
-                else:
-                    c.ellipse(X, Ytop - h * inch, X + w * inch, Ytop,
-                              stroke=1 if stroke else 0, fill=1 if fill else 0)
-        elif kind == 'rule' and w > 0:
-            c.setStrokeColor(HexColor(el.get('color') or '#000000'), alpha=alpha)
-            c.setLineWidth(rule_weight(el))
-            mid = Ytop - rule_weight(el) / 2.0
-            c.line(X, mid, X + w * inch, mid)
-        elif kind == 'barcode' and w > 0 and h > 0:
-            draw_barcode(c, el, X, Ytop, w * inch, h * inch)
-        elif kind == 'image' and drawable_art(el.get('src')) and w > 0 and h > 0:
-            img = ImageReader(engine._upright(art_file(el['src'])))  # as the browser shows it
-            iw, ih = img.getSize()
-            turn = turn_of(el)
-            if turn in (90, 270):
-                iw, ih = ih, iw                  # fitted as it will stand once turned
-            dw, dh, ox, oy = image_fit(iw, ih, w * inch, h * inch, el)
-            p = c.beginPath()
-            p.rect(X, Ytop - h * inch, w * inch, h * inch)
-            c.clipPath(p, stroke=0, fill=0)
-            if turn:
-                # about the centre of where the turned picture sits; clockwise
-                # on the page is a negative turn in PDF space
-                c.translate(X + ox + dw / 2.0, Ytop - oy - dh / 2.0)
-                c.rotate(-turn)
-                uw, uh = (dh, dw) if turn in (90, 270) else (dw, dh)
-                c.drawImage(img, -uw / 2.0, -uh / 2.0, uw, uh, mask='auto')
-            else:
-                c.drawImage(img, X + ox, Ytop - oy - dh, dw, dh, mask='auto')
-        elif kind == 'vector' and w > 0 and h > 0:
-            draw_vector(c, el, X, Ytop, w * inch, h * inch)
-        elif kind == 'field' and w > 0 and h > 0:
-            draw_field(c, el, X, Ytop, w * inch, h * inch,
-                       (live(x, y, w, h) or False) if live else False, alpha, sheet_h=H)
-        elif kind == 'text' and font_file(el.get('font')):
-            layout = text_layout(el)
-            lines[el.get('id', '')] = [ln for ln, _, _, _ in layout]
-            c.translate(X, Ytop)
-            if el.get('rotate') == 90:                        # reads top to bottom
-                c.rotate(-90)
-            c.setFillColor(HexColor(el.get('color') or '#000000'), alpha=alpha)
-            for line, dx, base, words in layout:
-                for run, x in (words or [(line, dx)]):
-                    t = c.beginText(x, -base)
-                    t.setFont(font_name(el['font']), el['size'])
-                    t.setCharSpace(el.get('tracking', 0.0))
-                    t.textOut(run)
-                    c.drawText(t)
-        c.restoreState()
+        try:
+            _draw_element(c, el, g, H, live, lines)
+        except Exception:
+            import logging
+            logging.exception('Drawing design element %s failed', el.get('id', '?'))
+        finally:
+            c.restoreState()
     return lines
+
+
+# the numbers an element is drawn with: a value that is neither a number nor
+# null (as the designer leaves an unset one) can't be drawn
+_NUMBERS = ('x', 'y', 'w', 'h', 'cx', 'size', 'leading', 'tracking', 'opacity',
+            'stroke_w', 'weight', 'vw', 'vh', 'zoom', 'turn', 'blank')
+
+
+def bad_numbers(el):
+    """The keys of element `el` holding something other than a finite number
+    (or null)."""
+    out = []
+    for k in _NUMBERS:
+        v = el.get(k)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v \
+                or v in (float('inf'), float('-inf')):
+            out.append(k)
+    return out
+
+
+def alpha_of(el):
+    """An element's opacity, 0-1 (unset is opaque)."""
+    try:
+        a = float(1.0 if el.get('opacity') is None else el['opacity'])
+    except (TypeError, ValueError):
+        return 1.0
+    return min(max(a, 0.0), 1.0) if a == a else 1.0
+
+
+def _draw_element(c, el, g, H, live, lines):
+    kind = el.get('type')
+    x, y, w, h = el_rect(g, el)
+    X, Ytop = x * inch, H - y * inch
+    alpha = alpha_of(el)
+    c.setFillAlpha(alpha)
+    if kind in ('rect', 'ellipse') and w > 0 and h > 0:
+        # no colour at all is black, as shapes always were; '' or 'none' is no fill
+        fill = el['color'] if 'color' in el else (None if el.get('stroke') else '#000000')
+        fill = None if fill in ('', 'none') else fill
+        stroke = _stroke(c, el, alpha)
+        if fill:
+            c.setFillColor(HexColor(fill), alpha=alpha)
+        if fill or stroke:
+            if kind == 'rect':
+                c.rect(X, Ytop - h * inch, w * inch, h * inch,
+                       stroke=1 if stroke else 0, fill=1 if fill else 0)
+            else:
+                c.ellipse(X, Ytop - h * inch, X + w * inch, Ytop,
+                          stroke=1 if stroke else 0, fill=1 if fill else 0)
+    elif kind == 'rule' and w > 0:
+        c.setStrokeColor(HexColor(el.get('color') or '#000000'), alpha=alpha)
+        c.setLineWidth(rule_weight(el))
+        mid = Ytop - rule_weight(el) / 2.0
+        c.line(X, mid, X + w * inch, mid)
+    elif kind == 'barcode' and w > 0 and h > 0:
+        draw_barcode(c, el, X, Ytop, w * inch, h * inch)
+    elif kind == 'image' and drawable_art(el.get('src')) and w > 0 and h > 0:
+        img = ImageReader(engine._upright(art_file(el['src'])))  # as the browser shows it
+        iw, ih = img.getSize()
+        turn = turn_of(el)
+        if turn in (90, 270):
+            iw, ih = ih, iw                  # fitted as it will stand once turned
+        dw, dh, ox, oy = image_fit(iw, ih, w * inch, h * inch, el)
+        p = c.beginPath()
+        p.rect(X, Ytop - h * inch, w * inch, h * inch)
+        c.clipPath(p, stroke=0, fill=0)
+        if turn:
+            # about the centre of where the turned picture sits; clockwise
+            # on the page is a negative turn in PDF space
+            c.translate(X + ox + dw / 2.0, Ytop - oy - dh / 2.0)
+            c.rotate(-turn)
+            uw, uh = (dh, dw) if turn in (90, 270) else (dw, dh)
+            c.drawImage(img, -uw / 2.0, -uh / 2.0, uw, uh, mask='auto')
+        else:
+            c.drawImage(img, X + ox, Ytop - oy - dh, dw, dh, mask='auto')
+    elif kind == 'vector' and w > 0 and h > 0:
+        draw_vector(c, el, X, Ytop, w * inch, h * inch)
+    elif kind == 'field' and w > 0 and h > 0:
+        draw_field(c, el, X, Ytop, w * inch, h * inch,
+                   (live(x, y, w, h) or False) if live else False, alpha, sheet_h=H)
+    elif kind == 'text' and font_file(el.get('font')):
+        layout = text_layout(el)
+        lines[el.get('id', '')] = [ln for ln, _, _, _ in layout]
+        c.translate(X, Ytop)
+        if el.get('rotate') == 90:                        # reads top to bottom
+            c.rotate(-90)
+        c.setFillColor(HexColor(el.get('color') or '#000000'), alpha=alpha)
+        for line, dx, base, words in layout:
+            for run, x in (words or [(line, dx)]):
+                t = c.beginText(x, -base)
+                t.setFont(font_name(el['font']), el['size'])
+                t.setCharSpace(el.get('tracking', 0.0))
+                t.textOut(run)
+                c.drawText(t)
 
 
 def _stroke(c, el, alpha):
@@ -877,6 +920,22 @@ def _vscale(el, bw, bh):
     return (bw / (vw * inch) if vw > 0 else 1.0), (bh / (vh * inch) if vh > 0 else 1.0)
 
 
+def _canvas_colours(c, colours):
+    """A gradient's colours as the canvas would set them: a shading bypasses
+    the canvas's colour hook, so a red-to-blue gradient stayed DeviceRGB in a
+    black-and-white press build and passed its checks (bug hunt 47.3). Two
+    that come out in different colour spaces (a colour interior turns only the
+    neutral one into K) are kept as they were set."""
+    enforce = getattr(c, '_enforceColorSpace', None)
+    if enforce is None:
+        return colours
+    from reportlab.lib.colors import CMYKColor
+    out = [enforce(x) for x in colours]
+    if len({isinstance(x, CMYKColor) for x in out}) > 1:
+        return colours
+    return out
+
+
 def draw_vector(c, el, X, Ytop, bw, bh):
     """A `vector` element: shapes a template drew, kept as its own paths.
 
@@ -899,7 +958,7 @@ def draw_vector(c, el, X, Ytop, bw, bh):
         try:
             c.saveState()
             fill, stroke = st.get('fill'), st.get('stroke')
-            op_a = float(el.get('opacity', 1.0))
+            op_a = alpha_of(el)
             # a ReportLab colour sets its own alpha, so the alpha goes in with it
             if fill:
                 c.setFillColor(HexColor(fill), alpha=op_a * float(st.get('fa', 1.0)))
@@ -935,7 +994,8 @@ def draw_vector(c, el, X, Ytop, bw, bh):
                 c.clipPath(p, stroke=0, fill=0)
                 c.setFillAlpha(op_a * float(st.get('fa', 1.0)))
                 c.linearGradient(x0, P(0, op[7])[1], x0, P(0, op[8])[1],
-                                 [HexColor(op[5]), HexColor(op[6])], extend=True)
+                                 _canvas_colours(c, [HexColor(op[5]), HexColor(op[6])]),
+                                 extend=True)
         except (TypeError, ValueError, IndexError, KeyError):
             pass                         # a malformed op is skipped, not the wrap
         finally:
@@ -992,11 +1052,13 @@ def missing(design):
     """[(what, [names])] for what a design names that isn't there any more: a
     text box whose font has left the library isn't printed at all, nor is a
     picture whose file has gone - so the checks have to say so."""
-    fonts, damaged, pictures = set(), set(), set()
+    fonts, damaged, pictures, unreadable = set(), set(), set(), set()
     for el in design.get('elements', []):
         if not isinstance(el, dict) or el.get('hidden'):
             continue
-        if el.get('type') == 'text' and not font_file(el.get('font')) \
+        if bad_numbers(el):                          # draw_elements leaves it off (48.5)
+            unreadable.add(str(el.get('label') or el.get('id') or el.get('type') or '?'))
+        elif el.get('type') == 'text' and not font_file(el.get('font')) \
                 and (el.get('text') or '').strip():
             name = os.path.basename(str(el.get('font') or '')) or '(no font)'
             (damaged if _font_path(el.get('font')) else fonts).add(name)
@@ -1012,6 +1074,31 @@ def missing(design):
     if pictures:
         out.append(('Pictures left off the cover - the file is gone or can’t be read',
                     sorted(pictures)))
+    if unreadable:
+        out.append(('Layers left off the cover - a size, place or opacity isn’t a number '
+                    '(open the design and save it again)', sorted(unreadable)))
+    return out
+
+
+def text_off_page(design, g):
+    """The text boxes of a page design that run past its trim: a long title
+    in a fixed-size box wraps on down through what is under it and off the
+    page, where print and the ebook cut it (bug hunt 47.4)."""
+    out = []
+    x0, y0 = g['edge'], g['edge']
+    x1 = g['wrap_w'] - g['edge']
+    y1 = g['wrap_h'] - g['edge']
+    eps = 0.01
+    for el in design.get('elements', []):
+        if (not isinstance(el, dict) or el.get('hidden') or el.get('type') != 'text'
+                or not (el.get('text') or '').strip()):
+            continue
+        try:
+            bx, by, bw, bh = text_bbox(g, el)
+        except Exception:
+            continue
+        if bx < x0 - eps or by < y0 - eps or bx + bw > x1 + eps or by + bh > y1 + eps:
+            out.append(label_text(el))
     return out
 
 
@@ -1116,7 +1203,69 @@ def print_warnings(design, g):
     if short:
         out.append('Reaches the edge but stops short of the bleed, so a sliver of what is '
                    'underneath may show where it is cut: ' + ', '.join(short))
+    # text across a fold or the trim: the designer's "Outside the safe zone"
+    # (bug hunt 46.10), which the package used to leave out
+    if not g.get('page'):
+        outside = [label_text(el) for el in design.get('elements', [])
+                   if el.get('type') == 'text' and not el.get('hidden')
+                   and el.get('anchor', 'sheet') != 'sheet' and _outside_safe(g, el)]
+        if outside:
+            out.append('Outside the safe zone, so it may be trimmed or fall on a fold: '
+                       + ', '.join(outside) + '. Move it in the Wrap designer.')
     return out
+
+
+def label_text(el):
+    """A text element's name in a warning, as the designer gives it."""
+    if el.get('label'):
+        return str(el['label'])
+    return '"' + str(el.get('text', ''))[:28] + '"'
+
+
+def text_bbox(g, el):
+    """A text element's box on the sheet (x, y, w, h; inches, y down), measured
+    the way static/wrap_designer.js bbox measures it."""
+    x, y, _, _ = el_rect(g, el)
+    lines = break_lines(el)
+    step = el['size'] * (el.get('leading') or 1.2)
+    blank = blank_of(el)
+    h = sum(step * (1.0 if ln.strip() else blank) for ln in lines) / 72.0
+    if el.get('w'):
+        w = el['w']
+    else:
+        w = max([line_width(ln, el) for ln in lines] + [0.0]) / 72.0
+        if el.get('align') == 'center':
+            x -= w / 2.0
+        elif el.get('align') == 'right':
+            x -= w
+    if el.get('rotate') == 90:
+        rx, ry, _, _ = el_rect(g, el)
+        return rx - h, ry, h, w
+    return x, y, w, h
+
+
+def _outside_safe(g, el):
+    """Whether a panel-anchored text element leaves its safe zone (the
+    designer's safeBox: WRAP_SAFE in from trim and folds, the spine's own)."""
+    try:
+        bx, by, bw, bh = text_bbox(g, el)
+    except Exception:
+        return False
+    s = engine.WRAP_SAFE
+    a = el.get('anchor')
+    ox, _ = origin(g, a)
+    pw = panel_width(g, a)
+    inset = min(engine.WRAP_SPINE_SAFE, pw / 2.0) if a == 'spine' else s
+    x0, x1 = ox + inset, ox + pw - inset
+    mid = bx + bw / 2.0
+    if g.get('flap') and mid < g['back_x']:
+        x0, x1 = g['edge'] + s, g['back_x'] - s
+    elif g.get('flap') and mid > g['front_x'] + g['panel_w']:
+        x0 = g['front_x'] + g['panel_w'] + s
+        x1 = g['front_x'] + g['panel_w'] + g['flap'] - s
+    y0, y1 = g['edge'] + s, g['edge'] + g['panel_h'] - s
+    eps = 0.005
+    return bx < x0 - eps or bx + bw > x1 + eps or by < y0 - eps or by + bh > y1 + eps
 
 
 def render_front(design, dims, out_path, dpi=300):

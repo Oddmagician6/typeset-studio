@@ -513,14 +513,16 @@
     while ((m = ATTR_RE.exec(rest)) !== null) {
       if (m[1] !== undefined) attrs[m[1]] = m[2]; else attrs[m[3]] = m[4];
     }
-    for (var k in attrs) attrs[k] = attrs[k].replace(ATTR_EQ_ESC, '$1=');
+    for (var k in attrs) attrs[k] = attrs[k].replace(ATTR_EQ_ESC, '$1$2=');
     return { blockType: blockType, attrs: attrs };
   }
   // A value's ` word="` would read as the next attribute starting, so its `=`
   // is written `\=` (bug hunt 44.7). Mirrors manuscript.attr_value_md.
-  var ATTR_EQ = /(\s[\p{L}\p{N}_]+)=(?=["“”])/gu;
-  var ATTR_EQ_ESC = /(\s[\p{L}\p{N}_]+)\\=(?=["“”])/gu;
-  function attrValueMd(v) { return String(v).replace(ATTR_EQ, '$1\\='); }
+  // one backslash more on the way out, one fewer on the way in, so a literal
+  // ` word\="` survives too (bug hunt 45.5)
+  var ATTR_EQ = /(\s[\p{L}\p{N}_]+)(\\*)=(?=["“”])/gu;
+  var ATTR_EQ_ESC = /(\s[\p{L}\p{N}_]+)\\(\\*)=(?=["“”])/gu;
+  function attrValueMd(v) { return String(v).replace(ATTR_EQ, '$1$2\\='); }
 
   // ---- markdown -> document model ------------------------------------------
 
@@ -683,7 +685,12 @@
       var marked = r.bold || r.italic || isMark(r);
       var text = marked ? emphMd([r], false) : r.text;
       if (!r.link) return text;
-      if (!marked) text = text.split('[').join(BSL + '[');   // (emphMd escapes its own)
+      if (!marked) {
+        // plain words are literal: a backslash before a bracket is the
+        // writer's, so it is doubled, or `A\]` came back `A]` (45.6)
+        text = text.replace(/(\\+)(?=[\[\]])/g, '$1$1');
+        text = text.split('[').join(BSL + '[');   // (emphMd escapes its own)
+      }
       return '[' + labelMd(text) + '](' + r.link + ')';      // a bare `]` ended it (44.9)
     }).join('');
   }

@@ -1745,7 +1745,10 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
         # as plain "??", not a link the check below could find (39.10)
         issues = dict(ms.get('ref_issues') or {})
         try:                                 # and the Book settings pages' (41.12)
-            gone = epub.matter_pageref_misses(ms, meta, preset)
+            # a page-by-page ebook leaves the Book settings pages out, and
+            # says so in its own rows (45.9)
+            gone = ([] if fixed_epub.wanted(meta)
+                    else epub.matter_pageref_misses(ms, meta, preset))
         except Exception:
             logging.exception('matter page reference check failed')
             gone = []
@@ -1766,7 +1769,7 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
     if ms is not None and meta is not None:
         # a placed design whose picture or font has gone renders without it,
         # yet as a whole picture - the file alone reads as complete (35.10)
-        for name, what, names in engine.pages_incomplete(ms, meta):
+        for name, what, names in engine.pages_incomplete(ms, meta, (preset or {}).get('trim')):
             checks.append({'label': 'Designed pages', 'ok': False,
                            'detail': f'“{name}”: {what.replace("off the cover", "off the page")}: '
                                      f'{", ".join(names[:5])}'})
@@ -4078,8 +4081,10 @@ def _wrap_dims(form, pages):
     pages = bound_pages(retailer, pages)
     # a case spine carries the boards as well as the paper — and a jacket wraps
     # that same case, so it takes the same spine
-    spine_w = pages * ppi + (_f(form, 'wrap_board', HARDCOVER['board'])
-                             if (hard or jacket) else 0.0)
+    # (the board field sits in the hardcover row, hidden for a jacket: a
+    # jacket takes the shared allowance, as Cover specs and the designer do)
+    spine_w = pages * ppi + (_f(form, 'wrap_board', HARDCOVER['board']) if hard
+                             else HARDCOVER['board'] if jacket else 0.0)
     a = _allowances(retailer, binding)
     dims = {
         'trim_w': trim_w,
@@ -4257,10 +4262,13 @@ def _wrap_front_path(proj):
 
 
 def _wrap_front_cache_key(design, dims):
-    """What a rendered front was cut from: the geometry and the design."""
+    """What a rendered front was cut from: the geometry, the design, and the
+    pictures and fonts it draws - a font deleted from the library left the old
+    front, title and all, in every rebuild (bug hunt 46.11)."""
     return json.dumps({'dims': dims,
                        'design': hashlib.sha1(json.dumps(design, sort_keys=True, default=str)
-                                              .encode('utf-8')).hexdigest()},
+                                              .encode('utf-8')).hexdigest(),
+                       'assets': wrap_design.asset_stamp(design)},
                       sort_keys=True, default=str)
 
 
@@ -4280,7 +4288,15 @@ def _render_wrap_front(design, dims, path):
 
 
 def _design_too_big(els):
-    """Why a design is past what may be saved, or ''."""
+    """Why a design is past what may be saved, or ''. (Also one whose element
+    holds a size, place or opacity that isn't a number: saved, it printed the
+    whole page as a "missing page design" stand-in - bug hunt 48.5.)"""
+    for el in els:
+        bad = wrap_design.bad_numbers(el)
+        if bad:
+            what = el.get('label') or el.get('id') or el.get('type') or 'an element'
+            return (f'The design was not saved: its layer "{what}" has a {bad[0]} that '
+                    'isn’t a number.')
     if len(els) > wrap_design.MAX_ELEMENTS:
         return (f'The design was not saved: it has {len(els)} elements, and a design can '
                 f'have at most {wrap_design.MAX_ELEMENTS}. Delete some and save again.')
@@ -4717,17 +4733,28 @@ PLAN_THUMBS = '_plan_thumbs'       # under OUT_DIR
 PLAN_THUMB_DPI = 36
 
 
-def _plan_numbered(proj):
+def _plan_numbered(proj, text=None):
     """Whether the plan can number pages: nothing generated comes before the
     first design (front matter, contents, a dedication or other extra), and
     the style puts no chapter-opening art in (it takes the first page, and
     every design after it moved one on while the plan still said page 1)."""
     try:
-        art = engine.chapter_art_src(load_preset(proj.get('preset', '')))
+        preset = load_preset(proj.get('preset', ''))
+        art = engine.chapter_art_src(preset)
     except Exception:
-        art = ''
-    return (proj.get('front_matter', 'full') == 'none' and not proj.get('include_toc')
-            and not matter.present(proj, 'front') and not art)
+        preset, art = None, ''
+    if not (proj.get('front_matter', 'full') == 'none' and not proj.get('include_toc')
+            and not matter.present(proj, 'front') and not art):
+        return False
+    # nor an untitled first chapter's made-up number ("Chapter 1"): it takes
+    # the first page, as the art does (bug hunt 47.5)
+    if text is not None and preset is not None:
+        try:
+            ms = manuscript.parse_markdown(text, smartquotes=False)
+            return not any(i == 0 for i, _ in engine.generated_heads(ms, preset))
+        except Exception:
+            return False
+    return True
 
 
 def _plan_total_known(proj):
@@ -4741,7 +4768,7 @@ def _plan_data(pid, proj, text=None):
         text = _project_manuscript_text(proj, report_import=False, save_images=False)
     items = page_plan.split(text)
     designs = _page_designs(proj)
-    numbered = _plan_numbered(proj)
+    numbered = _plan_numbered(proj, text)
     slots, pages = page_plan.layout(items, designs, wrap_design.find_page, wrap_design.is_spread)
     if not numbered:
         slots = [{'item': i, 'pages': []} for i in range(len(items))]
@@ -4837,6 +4864,21 @@ def _plan_write_locked(pid, proj, rev, build, still_mine):
     return jsonify(_plan_data(pid, proj, text))
 
 
+_PLAN_TAKEN_MAX = 50
+
+
+def _taken_piece(text, design, designs):
+    """A page piece taken out of the plan earlier, as it was written, if it
+    still reads as one fence placing `design`; else None."""
+    if not text:
+        return None
+    pieces = page_plan.split(text)
+    if (len(pieces) != 1 or pieces[0]['kind'] != 'page'
+            or wrap_design.find_page(designs, pieces[0]['src']) is not design):
+        return None
+    return pieces[0]
+
+
 @app.route('/project/<pid>/plan/save', methods=['POST'])
 def page_plan_save(pid):
     """The plan in its new order: [{"text": i} | {"page": i} | {"src": name}],
@@ -4850,7 +4892,9 @@ def page_plan_save(pid):
         designs = _page_designs(proj)
         if not isinstance(order, list):
             return 'That plan could not be read.'
-        new, used = [], set()
+        taken = {k: v for k, v in (proj.get('plan_taken') or {}).items()
+                 if isinstance(k, str) and isinstance(v, str)}
+        new, used, back = [], set(), set()
         for o in order:
             if not isinstance(o, dict):
                 return 'That plan could not be read.'
@@ -4858,8 +4902,11 @@ def page_plan_save(pid):
                 d = wrap_design.find_page(designs, o.get('src'))
                 if d is None:
                     return f'This book has no page called "{o.get("src")}".'
-                new.append({'kind': 'page', 'src': d['name'],
-                            'text': page_plan.fence(d['name'])})
+                key = wrap_design.page_name(d['name'])
+                new.append(_taken_piece(taken.get(key), d, designs)
+                           or {'kind': 'page', 'src': d['name'],
+                               'text': page_plan.fence(d['name'])})
+                back.add(key)
                 continue
             key = 'text' if 'text' in o else 'page'
             i = o.get(key)
@@ -4870,6 +4917,21 @@ def page_plan_save(pid):
             new.append(items[i])
         if any(it['kind'] == 'text' and i not in used for i, it in enumerate(items)):
             return 'The plan left out some of the manuscript\'s text, so nothing was changed.'
+        # a page taken out is remembered as it was written (its side, its
+        # picture description), so putting it back restores it: the new fence
+        # named only the design (bug hunt 47.8)
+        for i, it in enumerate(items):
+            if it['kind'] == 'page' and i not in used:
+                key = wrap_design.page_name(it['src'])
+                taken.pop(key, None)
+                taken[key] = it['text']
+        for key in back:
+            taken.pop(key, None)
+        taken = dict(list(taken.items())[-_PLAN_TAKEN_MAX:])
+        if taken:
+            proj['plan_taken'] = taken
+        else:
+            proj.pop('plan_taken', None)
         return new
 
     return _plan_write(pid, proj, body.get('rev'), build)
@@ -4972,6 +5034,33 @@ def _pb_font(name):
     return ttf[0] if ttf else name
 
 
+def _fit_starter(els, gap=0.3, smallest=18):
+    """A starter title page's text stacked to fit: the title smaller until it
+    clears what is under it, then whatever is under it moved down past it. At
+    a fixed 40 pt a long title ran through the byline and off the page
+    (bug hunt 47.4); one still too long is left for the build to warn of."""
+    def tall(el):
+        try:
+            lines = wrap_design.break_lines(el)
+        except Exception:
+            return 0.0
+        return len(lines) * el['size'] * el['leading'] / 72.0
+
+    texts = [e for e in els if e.get('type') == 'text']
+    if len(texts) < 2:
+        return els
+    title, below = texts[0], texts[1]
+    room = below['y'] - gap - title['y']
+    while tall(title) > room and title['size'] > smallest:
+        title['size'] = max(smallest, title['size'] - 2)
+    bottom = title['y'] + tall(title)
+    for el in texts[1:]:
+        if el['y'] < bottom + gap:
+            el['y'] = round(bottom + gap, 3)
+        bottom = el['y'] + tall(el)
+    return els
+
+
 def picture_book_starters(title, subtitle, author, year, publisher, trim_w):
     """The title, copyright and dedication pages of a new picture book, as
     page designs, with the book's details in them."""
@@ -4993,6 +5082,7 @@ def picture_book_starters(title, subtitle, author, year, publisher, trim_w):
     title_els.append(text('author', 4.4, f'by {author}' if author else 'by Author', reg, 20))
     if publisher:
         title_els.append(text('publisher', 6.6, publisher, reg, 12))
+    _fit_starter(title_els)
     who = author or 'Author'
     lines = [f'Text copyright © {year} {who}',
              f'Illustrations copyright © {year} {who}',
@@ -7622,7 +7712,9 @@ def _wrap_warnings(res, glyphs=None):
     its fonts don't have - for Cover Studio and Send to print alike."""
     out = []
     for where in res.get('overflow', []):
-        foot = 'the barcode area' if where == 'back cover' else 'the bottom of the flap'
+        foot = {'back cover': 'the barcode area or the edge of the panel',
+                'front cover': 'the footer, so its last lines are left off'}.get(
+                    where, 'the bottom of the flap')
         out.append(f'The {where} copy is too long to fit: it runs past {foot}. '
                    'Shorten it.')
     glyphs = res.get('glyphs_missing') if glyphs is None else glyphs

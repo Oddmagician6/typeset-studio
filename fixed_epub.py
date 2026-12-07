@@ -207,6 +207,10 @@ def notes(ms, meta, preset):
         em = (preset or {}).get('endnotes') or {}
         left_out.append('Footnotes' if em.get('placement') == 'foot'
                         else _snippet(_plain(em.get('heading') or 'Notes')))
+    # an untitled chapter's number, an untitled part's divider: print gives
+    # each a page the ebook doesn't have (bug hunt 47.5)
+    import engine
+    left_out += [words for _, words in engine.generated_heads(ms, preset)]
     left_out = ([s['key'].replace('_', ' ').capitalize()
                  for s in matter.present(meta or {}, 'front')] + left_out
                 + [s['key'].replace('_', ' ').capitalize()
@@ -305,7 +309,8 @@ def words_html(design, g, fonts, shift_x=0.0, page_w=None):
     texts = []
     for z, el in enumerate(design.get('elements', []), start=1):
         if not isinstance(el, dict) or el.get('type') != 'text' or el.get('hidden') \
-                or el.get('font') not in fonts or not str(el.get('text', '')):
+                or el.get('font') not in fonts or not str(el.get('text', '')) \
+                or W.bad_numbers(el):            # left off the picture too (48.5)
             continue
         x, y, w, _ = W.el_rect(g, el)
         texts.append((round(y, 3), round(x, 3), z, el))
@@ -342,8 +347,8 @@ def words_html(design, g, fonts, shift_x=0.0, page_w=None):
                  f'color:{el.get("color") or "#000000"}']
         if el.get('tracking'):
             style.append(f'letter-spacing:{_num(float(el["tracking"]) * k)}px')
-        if float(el.get('opacity', 1.0)) < 1.0:
-            style.append(f'opacity:{float(el["opacity"]):.3f}')
+        if W.alpha_of(el) < 1.0:
+            style.append(f'opacity:{W.alpha_of(el):.3f}')
         if el.get('rotate') == 90:
             style.append('transform:rotate(90deg);transform-origin:0 0')
         # a space between the placed pieces: unseen (it collapses), but the
@@ -387,8 +392,13 @@ def _render_art(design, trim_w, trim_h, tmpdir, stem, background=None):
             H = g['wrap_h'] * inch
             if W.is_spread(design):
                 fold = g['spine_x'] * inch
-                engine.paint_background(c, background, 0, 0, fold, H)
-                engine.paint_background(c, background, fold, 0, g['wrap_w'] * inch - fold, H)
+                # each page's picture centred on its own trim, its bleed all
+                # round, as print centres it (bug hunt 47.7)
+                full = (g['trim_w'] + 2 * g['bleed']) * inch
+                b = g['bleed'] * inch
+                engine.paint_background(c, background, 0, 0, fold, H, cover=(0, 0, full, H))
+                engine.paint_background(c, background, fold, 0, g['wrap_w'] * inch - fold, H,
+                                        cover=(fold - b, 0, full, H))
             else:
                 engine.paint_background(c, background, 0, 0, g['wrap_w'] * inch, H)
     W.render_page(art, trim_w, trim_h, whole, dpi=art_dpi(trim_w, trim_h), under=under)
@@ -486,6 +496,14 @@ def build(ms, preset, out_path, meta):
     tw, th = float(trim['w']), float(trim['h'])
     vw, vh = round(tw * PX), round(th * PX)
     pages, _, _ = sequence(ms, meta.get('page_designs') or [])
+    if not any(not pg.get('blank') for pg in pages):
+        # an ebook with nothing in its reading order is not an EPUB (3.3 wants
+        # one spine item at least): it was written, and only the checks after
+        # it said so (bug hunt 47.6)
+        raise RuntimeError('A page-by-page (fixed layout) ebook is made of the book\'s '
+                           'designed pages, and this manuscript places none. Place a page '
+                           'design with ~~~ page src="…", or choose "Flowing text" for the ebook '
+                           'layout in Book settings.')
     used = []
     for pg in pages:
         if not pg.get('blank') and pg['design'] not in used:

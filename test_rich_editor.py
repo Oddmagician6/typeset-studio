@@ -243,6 +243,10 @@ EXPECT = {
                    '~~~ poem title="Lines width\\="wide"" width="narrow"\nA\n~~~\n',
                    '{"title":"Lines width=\\"wide\\"","width":"narrow"}'],
     'bh44-statblock-link': '# One\n\n~~~ statblock\n# Imp\nLanguages: [Aquan \\]](https://example.test/aquan)\n~~~\n',
+    # bug hunt round 11, section 45
+    'bh45-paste-cell-br': '# One\n\n~~~ table\nRegion | Count\nSouth | 4\nNorth Harbor | East\n~~~\n',
+    'bh45-model': ['~~~ poem title="Example width\\\\="wide""\nA\n~~~\n', 'true',
+                   '# One\n\n~~~ statblock\n# Imp\nLanguages: [A\\\\\\]](https://example.test/a)\n~~~\n'],
     'bh44-paste-poem-mid': '# One\n\nBefore\n\n~~~ poem\nA verse\n~~~\n\nafter.\n',
     'bh44-copy-table': '# One\n\n~~~ table header="2" caption="Tide schedule"\nA | B\nC | D\nE | F\n~~~\n\nProse.x\n\n'
                        '~~~ table header="2" caption="Tide schedule"\nA | B\nC | D\nE | F\n~~~\n',

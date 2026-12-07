@@ -79,11 +79,21 @@ def upper_for(text, lang):
     p = (lang or '').split('-')[0].lower()
     if p in ('tr', 'az'):
         text = text.replace('i', 'İ')
-    out = text.upper()
-    if p == 'el' and '́' in unicodedata.normalize('NFD', out):
-        out = unicodedata.normalize(
-            'NFC', unicodedata.normalize('NFD', out).replace('́', ''))
-    return out
+    if p != 'el':
+        return text.upper()
+    # The disjunctive `ή` ("or") keeps its accent as `Ή`: without it, it
+    # reads as the article `η` (bug hunt 45.7, W3C grek-gap).
+    parts = _GREEK_OR.split(unicodedata.normalize('NFC', text))
+    return 'Ή'.join(_greek_caps(s) for s in parts)
+
+
+# A standalone `ή`, precomposed (U+03AE or the oxia U+1F75) after NFC.
+_GREEK_OR = re.compile('(?<![\\ẁ-ͯ])[ήή](?![\\ẁ-ͯ])')
+
+
+def _greek_caps(text):
+    out = unicodedata.normalize('NFD', text.upper())
+    return unicodedata.normalize('NFC', out.replace('́', ''))
 
 
 def nfc_name(name):
@@ -160,20 +170,22 @@ def parse_attrs(text):
     """`key="value" …` -> {key: value}, in the order written. A value's own
     ` word\\="` (see attr_value_md) reads back as ` word="`."""
     return {(m.group(1) or m.group(3)):
-            _ATTR_EQ_ESC.sub(r'\1=', m.group(2) if m.group(1) else m.group(4))
+            _ATTR_EQ_ESC.sub(r'\1\2=', m.group(2) if m.group(1) else m.group(4))
             for m in _ATTR_RE.finditer(text)}
 
 
-_ATTR_EQ = re.compile(r'(\s\w+)=(?=["“”])')
-_ATTR_EQ_ESC = re.compile(r'(\s\w+)\\=(?=["“”])')
+_ATTR_EQ = re.compile(r'(\s\w+)(\\*)=(?=["“”])')
+_ATTR_EQ_ESC = re.compile(r'(\s\w+)\\(\\*)=(?=["“”])')
 
 
 def attr_value_md(value):
     """A value as written between an attribute's quotes. A ` word="` in it
     would read as the next attribute starting (a poem titled
     `Lines width="wide"` came back `Lines width=`, bug hunt 44.7), so its `=`
-    is written `\\=`."""
-    return _ATTR_EQ.sub(r'\1\\=', str(value))
+    is written `\\=`. Backslashes already before that `=` gain one more, so
+    ` word\\="` written literally comes back as itself rather than as
+    ` word="` (bug hunt 45.5): reading takes exactly one away."""
+    return _ATTR_EQ.sub(r'\1\2\\=', str(value))
 
 
 # Backslash escapes for literal emphasis / marker characters. A writer (or the
@@ -953,6 +965,7 @@ def parse_markdown(raw, smartquotes=True):
     # part tracking
     current_part = None
     part_number  = 0
+    part_tail    = False      # a part marker ended a chapter (47.2)
 
     # endnote-definition state (`[^label]: …`, continued on following lines)
     note_label     = None
@@ -1068,10 +1081,13 @@ def parse_markdown(raw, smartquotes=True):
         in_block = False
 
     def new_chapter(title, byline=None, unnumbered=False):
-        nonlocal cur
+        nonlocal cur, part_tail
         flush_para() if cur else None
         cur = {'title': title, 'byline': byline, 'part': current_part, 'blocks': [],
                'note_defs': {}}
+        if part_tail and title is None and not byline:
+            unnumbered = True           # a part's text before its first heading
+        part_tail = False
         if unnumbered:
             cur['unnumbered'] = True
         chapters.append(cur)
@@ -1127,6 +1143,16 @@ def parse_markdown(raw, smartquotes=True):
                 part_number += 1
                 part_title = m_part.group(1).strip() or None
                 current_part = {'title': part_title, 'number': part_number}
+                # the chapter before the marker ends here: what follows is in
+                # the part. Carried on in that chapter, a part with no heading
+                # after it (a picture book's pages, a page moved above the
+                # marker in Page Plan) lost its divider (bug hunt 47.2). Text
+                # with no heading of its own opens an untitled, unnumbered
+                # chapter: the part's own pages, with no "Chapter N" made up
+                if cur is not None:
+                    flush_note()
+                    cur = None
+                    part_tail = True
                 continue
 
         # ~~~ fence — toggle doc-block mode; optional type + attrs on opening line
