@@ -8,6 +8,72 @@ line here.
 
 ---
 
+## 1.16.6 — 7 December 2026
+
+A bug-fix release: round eleven of the bug hunt, covering covers and wraps,
+picture books and page-by-page ebooks, and two-column books with designed
+pages.
+
+### Fixed
+
+**Since 1.16.5**
+
+- A full-bleed picture's caption note that cites another note twice prints
+  that note once, and in a two-column book a note cited only in a full-bleed
+  picture's caption prints on the picture's page.
+- A line break in a table cell pasted into Rich mode stays in the cell.
+- A literal `word\="` in a block's attribute value, and a backslash before
+  a bracket in a stat block link, survive saving.
+- Greek capitals keep the accent of the word `ή`.
+- Huge column widths (`widths="1e308,1e308"`) share the table evenly.
+- The ebook's check on the Foreword's page references reads the paragraphs
+  as they are set, and is skipped for a page-by-page ebook.
+- A private-use language tag may repeat a one-letter part.
+- A book title that happens to contain `/ca 0.5` is no longer reported as
+  transparency, and the press check reads page boxes correctly.
+
+**Covers and wraps**
+
+- An edit made in the Wrap designer while it is saving stays marked unsaved.
+- Cover Studio's "From a book" resets an unbuilt book's page count and
+  clears an empty title.
+- A jacket's spine takes the board allowance, not a hidden hardcover field.
+- Front art is centred on the trimmed front and grows to cover the turn-in.
+- Long collection lines, flap titles, epigraphs and emblems stay inside their
+  panels; anything cut is flagged as front-cover overflow.
+- The flap photo fits the flap, Send to print repeats the designer's
+  safe-zone warning, and changing a picture refreshes the cached front.
+
+**Picture books and page-by-page ebooks**
+
+- Renaming a page design updates a placement that follows a block left open.
+- Moving a page above a `=== Part` marker in Page Plan keeps the part's
+  other pages in it.
+- Design gradients print in greys in a black-and-white press build, and the
+  press check catches colour gradients.
+- A long title on a new picture book steps down to fit, and designed-page
+  text that runs off the page is flagged.
+- Page Plan and the page-by-page ebook allow for a generated "Chapter 1"
+  page, so their pages and spreads match the PDF.
+- A page-by-page ebook with no designed pages is refused instead of coming
+  out empty.
+- A style's background is cropped the same in print and the ebook.
+- A page taken out in Page Plan and put back keeps its side and picture
+  description.
+
+**Two columns and designed pages**
+
+- A chapter that ends on a full-page picture no longer leaves an empty page
+  before the next chapter.
+- A footnote cited in a drop-cap opening paragraph moves to the next page
+  with the paragraph.
+- One broken layer in a page design is refused on save, and if one is
+  already saved only that layer is left off (and named in the checks);
+  before, the whole page or spread printed as "missing page design".
+- Evening out the columns at a chapter's end never splits a picture from
+  its caption.
+- A heading just before a `span="yes"` picture stays on the picture's page.
+
 ## 1.16.5 — 4 December 2026
 
 A bug-fix release: round ten of the bug hunt, covering the PDF files
