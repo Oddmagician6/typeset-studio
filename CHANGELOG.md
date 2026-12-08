@@ -8,6 +8,85 @@ line here.
 
 ---
 
+## 1.16.7 — 8 December 2026
+
+A bug-fix release: round twelve of the bug hunt, covering what changed in
+1.16.6, Word import, preflight and the results page, and contents, running
+heads and page numbers.
+
+### Fixed
+
+**Since 1.16.6**
+
+- In a two-column book, headings before a full-width block stay with it
+  again without breaking the build, and a heading and a small full-width
+  figure that fit on the page are no longer pushed to the next one.
+- A page design saved with numbers as text (`"0.5"`) draws and saves, and a
+  layer that can't be drawn no longer stops the other checks.
+- A part's untitled opening text no longer moves every later chapter's
+  `#chapter-N` link on by one, and text under a part marker on the first
+  line is never numbered as Chapter 1.
+- The ebook's contents leave out a part's untitled text, as the PDF's do.
+- Greek: an already-capital `Ή` keeps its accent.
+- The press check no longer mistakes words in a title for colour or
+  transparency settings.
+
+**Covers and designed pages**
+
+- A word too long to break that runs off a designed page is named by the
+  Designed pages check.
+- A front-flap title that runs off the flap is warned about.
+- A designed cover's copy cut short at the footer is reported for the PDF,
+  the EPUB and the front-cover preview.
+- A page taken out in the Page Plan and then renamed keeps its side and
+  description.
+- The Page Plan reads an escaped `\="` in a placement as the typesetter does.
+
+**Word import**
+
+- Pictures and text boxes deleted with tracked changes stay deleted.
+- Replacing the manuscript in Book settings names the placed designed pages
+  the new draft drops and what the import couldn't keep, and refuses a file
+  with nothing the book would print.
+- A hard page or column break inside a paragraph no longer joins two words.
+- Headings set by an outline level (on the paragraph or its style) are
+  read as headings.
+- Numbered lists that keep counting across levels keep their numbers.
+- Bold and italic set by a character style are kept.
+- Links keep their address, a picture anchored to a heading is placed after
+  it, notes are found however Word stored them, and a note on a Read Aloud heading
+  stays in the box.
+- A table row that starts with skipped columns stays inside the table.
+
+**Preflight and results**
+
+- Send to print from the results page or the shelf can no longer package a
+  different book that was given the same ID.
+- A back-cover picture whose file has gone gets a failing check.
+- The print specifications take the book's printer and binding into account.
+- Rebuild all shows the new download links and the press check.
+- The ebook checks name a missing chapter-opening picture, a missing
+  scene-break picture, and designed pages that are described only by
+  their names.
+
+**Contents, running heads and page numbers**
+
+- A chapter that opens on a full-page figure counts the figure as its first
+  page, with no blank page before it.
+- A two-line chapter title with a deep sink stays on the page the contents
+  name.
+- With right-hand starts on, a chapter opening on a spread no longer adds
+  two blank pages.
+- A part title that runs over two pages has no page number or running head
+  on either page.
+- Two part markers in a row, or one at the very end, each print their
+  divider page and appear in the contents and the ebook.
+- The ebook's page list sends a part divider's page to the divider.
+- In two columns, the paragraph after a chapter's opening figure gets its own
+  entry in the ebook's page list.
+- A heading in an untitled, unnumbered chapter is no longer bookmarked under
+  the chapter before it.
+
 ## 1.16.6 — 7 December 2026
 
 A bug-fix release: round eleven of the bug hunt, covering covers and wraps,
