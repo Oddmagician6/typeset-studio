@@ -1510,6 +1510,11 @@ def _preflight(build_result, preset, page_count, paper=None, binding=None, retai
             + ' - those print as blank boxes or not at all. Pick a style whose font '
               'has them, or upload one that does')})
 
+    if build_result.get('cover_overflow'):          # bug hunt 49.10
+        checks.append({'label': 'Cover copy', 'ok': False, 'detail': (
+            'The front cover\u2019s copy is too long to fit: it runs past the footer, '
+            'so its last lines are left off. Shorten it in the cover editor')})
+
     if build_result.get('cover_glyphs_missing'):
         checks.append({'label': 'Cover lettering', 'ok': False, 'detail': (
             'The cover\u2019s fonts have no letters for '
@@ -1766,6 +1771,21 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
         gone = engine.page_background_missing(preset or {})
         if gone:
             checks.append(_background_check(gone, 'are drawn'))
+    if ms is not None and preset and not fixed_epub.wanted(meta):
+        # the style's own pictures: the builder leaves the chapter art out and
+        # sets the scene glyph in place of its picture, so the file holds no
+        # "missing image" note for the check above to find
+        art = engine.chapter_art_src(preset)
+        path = engine._figure_asset_path(art) if art else None
+        if art and ms.get('chapters') and (not path or engine.picture_unreadable(path)):
+            checks.append({'label': 'Chapter art', 'ok': False, 'detail': (
+                f'The style\u2019s chapter-opening picture {os.path.basename(art)} isn\u2019t '
+                'in the figure library, or can\u2019t be read, so the chapters open without '
+                'it - upload it on the Figures page, or pick another in the style')})
+        scene = engine.scene_image_missing(preset)
+        if scene and any(b[0] == 'scene' for ch in ms.get('chapters', [])
+                         for b in ch.get('blocks', [])):
+            checks += _missing_checks(scene_image=scene)
     if ms is not None and meta is not None:
         # a placed design whose picture or font has gone renders without it,
         # yet as a whole picture - the file alone reads as complete (35.10)
@@ -1777,6 +1797,12 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
         # the EPUB's own checks only see a cover it declares: one left off
         # because its template was deleted read as all clear
         checks += _missing_checks(template_gone=meta.get('cover_template') or '?')
+    if meta is not None and meta.get('cover_overflow'):
+        # its cover is page 1 of the book, rasterised: copy cut short there
+        # is cut short here too (49.10)
+        checks.append({'label': 'Cover copy', 'ok': False, 'detail': (
+            'The front cover\u2019s copy is too long to fit: it runs past the footer, '
+            'so its last lines are left off. Shorten it in the cover editor')})
     extra = _run_epubcheck(path)
     if extra:
         checks.append(extra)
@@ -1807,18 +1833,32 @@ def _cover_jpeg_size(path):
         return None
 
 
-def print_spec(page_count, preset):
-    """Return a dict of spine widths and minimum inside-margin info for the result page."""
+def print_spec(page_count, preset, retailer=None, binding=None):
+    """Return a dict of spine widths and minimum inside-margin info for the result page.
+
+    With a book's printer and binding (a project's results), the spines are
+    worked out as Send to print and the wrap work them out - IngramSpark's
+    barcode page bound in, a case's boards added - and the table says for what.
+    Without them (a one-off build) they are a paperback's, and say so.
+    """
     inside    = preset['margins']['inside']
     kdp_min   = _min_inside(page_count, _KDP_MARGINS)
     ingram_min = _min_inside(page_count, _INGRAM_MARGINS)
+    retailer = retailer if retailer in WRAP_RETAILERS else None
+    binding = binding if binding in ('paperback', 'hardcover', 'jacket') else 'paperback'
+    bound = bound_pages(retailer or 'kdp', page_count)
+    board = HARDCOVER['board'] if binding in ('hardcover', 'jacket') else 0.0
+    what = {'paperback': 'paperback', 'hardcover': 'hardcover (boards included)',
+            'jacket': 'dust jacket (boards included)'}[binding]
     return {
         'page_count': page_count,
         'inside':     round(inside, 3),
         # an odd count is bound with a blank on the back of its last leaf, so
         # the spine is that leaf thicker - as the wrap and Send to print have it
-        'spines':     {k: round((page_count + page_count % 2) * v['ppi'], 3)
+        'spines':     {k: round(bound * v['ppi'] + board, 4)
                        for k, v in _PAPER.items()},
+        'spine_for':  (f'{WRAP_RETAILERS[retailer]["label"]} {what}' if retailer
+                       else what),
         'paper':      {k: v['label'] for k, v in _PAPER.items()},
         'kdp_min':    kdp_min,
         'ingram_min': ingram_min,
@@ -3682,7 +3722,8 @@ def _cover_page_jpeg(preset, meta, jpg_path):
     the book itself carries it, which is the only version worth sending to a
     shop. Typesets one cover page over a stub manuscript rather than the whole book.
     Raises on any failure (no PyMuPDF/Pillow, a render error) — callers decide
-    whether a missing cover is fatal.
+    whether a missing cover is fatal. Returns whether the cover's copy ran
+    past its room (49.10).
     """
     import fitz
     from PIL import Image
@@ -3705,7 +3746,7 @@ def _cover_page_jpeg(preset, meta, jpg_path):
         cover_meta.update(front_matter='none', include_toc=False,
                           right_hand_starts=False, bleed=False)
         stub = manuscript.parse_markdown('# Cover\n\nCover.', smartquotes=False)
-        engine.build_pdf(stub, preset, pdf_path, cover_meta)
+        over = bool(engine.build_pdf(stub, preset, pdf_path, cover_meta).get('cover_overflow'))
 
         with fitz.open(pdf_path) as doc:
             page = doc[0]
@@ -3718,6 +3759,7 @@ def _cover_page_jpeg(preset, meta, jpg_path):
         # JPEG, else a photographic-family cover makes a multi-megabyte ebook.
         Image.open(io.BytesIO(png)).convert('RGB').save(
             jpg_path, 'JPEG', quality=88, optimize=True)
+        return over
     finally:
         try:
             os.remove(pdf_path)
@@ -3770,7 +3812,7 @@ def _epub_cover(preset, meta):
     os.close(jpg_fd)
     try:
         try:
-            _cover_page_jpeg(preset, meta, jpg_path)
+            over = _cover_page_jpeg(preset, meta, jpg_path)
             img_path = jpg_path
         except Exception:
             logging.exception('cover page for EPUB failed; building without it')
@@ -3779,6 +3821,8 @@ def _epub_cover(preset, meta):
         if img_path:
             out = dict(meta)
             out['cover_image'] = img_path
+            if over:
+                out['cover_overflow'] = True
             yield out
         elif engine._front_art(meta) and not _image_file_ok(engine._front_art(meta)):
             # damaged art: no cover beats a cover image no reader can open
@@ -3910,12 +3954,16 @@ def cover_preview():
         fd, tmp_path = tempfile.mkstemp(suffix='.pdf')
         os.close(fd)
         try:
-            engine.build_pdf(ms, preset, tmp_path, meta)
+            res = engine.build_pdf(ms, preset, tmp_path, meta)
             doc = fitz.open(tmp_path)
             pix = doc[0].get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
             b64 = base64.b64encode(pix.tobytes('png')).decode()
             doc.close()
-            return jsonify({'ok': True, 'image': f'data:image/png;base64,{b64}'})
+            # copy cut at the footer, as the wrap preview says it (49.10)
+            warns = _wrap_warnings({'overflow': ['front cover']
+                                    if res.get('cover_overflow') else []})
+            return jsonify({'ok': True, 'image': f'data:image/png;base64,{b64}',
+                            'warnings': warns})
         finally:
             try:
                 os.remove(tmp_path)
@@ -4311,7 +4359,7 @@ def _clean_design(design):
     elements, sized within reason. Anything else is refused, not repaired."""
     if not isinstance(design, dict) or not isinstance(design.get('elements'), list):
         return None
-    els = [e for e in design['elements'] if isinstance(e, dict)]
+    els = [wrap_design.coerce_numbers(e) for e in design['elements'] if isinstance(e, dict)]
     if _design_too_big(els):
         return None
     return wrap_design.upgrade({'elements': els})
@@ -4533,7 +4581,7 @@ def _page_designs(proj):
             # out: the designer threw reading it and the page would not open
             if not all(isinstance(e, dict) for e in d['elements']):
                 d = dict(d, elements=[e for e in d['elements'] if isinstance(e, dict)])
-            out.append(d)
+            out.append(wrap_design.coerce_design(d))     # "0.5" saved as text (49.3)
     return out
 
 
@@ -4634,6 +4682,7 @@ def _page_designer_save(pid, body, name, design):
         proj['page_renames'] = renames
     else:
         proj.pop('page_renames', None)
+    _move_taken(proj, was if old is not None and name != was else None, name)
     proj['updated'] = saved
     # renamed: the manuscript places it by its new name too (#75b-2), so the
     # page plan and the build keep it where it was
@@ -4655,6 +4704,26 @@ def _page_designer_save(pid, body, name, design):
     return jsonify(ok=True, name=name, saved=saved, designs=_page_info(proj)['designs'])
 
 
+def _move_taken(proj, was, name):
+    """A page taken out of the Page Plan is remembered by name (`plan_taken`,
+    47.8). Renamed `was` -> `name`, the memory goes with it; `name` new (or
+    deleted, `was` None), whatever was remembered under it is another page's,
+    and goes: a new page of an old name took its side and description, and
+    the renamed one lost them (bug hunt 49.11)."""
+    taken = {k: v for k, v in (proj.get('plan_taken') or {}).items()
+             if isinstance(k, str) and isinstance(v, str)}
+    taken.pop(wrap_design.page_name(name), None)
+    if was:
+        text = taken.pop(wrap_design.page_name(was), None)
+        if text:
+            taken[wrap_design.page_name(name)] = page_plan.rename(
+                text, was, name, key=wrap_design.page_name)
+    if taken:
+        proj['plan_taken'] = taken
+    else:
+        proj.pop('plan_taken', None)
+
+
 @app.route('/page-designer/<pid>/delete', methods=['POST'])
 def page_designer_delete(pid):
     name = wrap_design.page_name((request.get_json(silent=True) or {}).get('name'))
@@ -4664,6 +4733,7 @@ def page_designer_delete(pid):
         gone = wrap_design.find_page(designs, name)
         if gone is not None:
             designs.remove(gone)
+            _move_taken(proj, None, name)       # nothing of it for a page made later
             if designs:
                 proj['page_designs'] = designs
             else:
@@ -5882,6 +5952,7 @@ def generate():
 
     out_name  = ''
     epub_name = ''
+    epub_cover_over = False
     screen_name = ''
 
     build_result = None
@@ -5916,6 +5987,7 @@ def generate():
             with _epub_cover(preset, meta) as emeta:
                 epub.build_epub(ms, preset, os.path.join(OUT_DIR, epub_name),
                                 _with_print_pages(emeta, build_result))
+                epub_cover_over = bool(emeta.get('cover_overflow'))
         except Exception as exc:
             logging.error('EPUB build failed: %s', traceback.format_exc())
             flash(f'EPUB build failed: {exc}')
@@ -5938,7 +6010,9 @@ def generate():
                            chapters=chapters, ms_path=ms_path, ms_type=ms_type,
                            cover_path=cover_path, from_project=None, fmt=fmt,
                            spec=spec, preflight=preflight, press=press,
-                           epub_preflight=_epub_preflight(epub_name, ms, meta, preset))
+                           epub_preflight=_epub_preflight(
+                               epub_name, ms, dict(meta, cover_overflow=epub_cover_over),
+                               preset))
 
 
 # ----------------------------------------------------------------- preview
@@ -6527,6 +6601,32 @@ def _drop_unclaimed(pid, names):
         _drop_files([n for n in names if os.path.normcase(n) not in keep])
 
 
+def _has_content(text):
+    """Whether a manuscript holds anything the book would print."""
+    try:
+        return bool(manuscript.parse_markdown(text, smartquotes=False)['chapters'])
+    except Exception:
+        return bool((text or '').strip())
+
+
+def _unplaced_pages(old_text, new_text):
+    """The designs `old_text` places on pages and `new_text` doesn't (each as
+    often as it was placed), in the old order."""
+    def pages(text):
+        try:
+            return [it['src'] for it in page_plan.split(text) if it['kind'] == 'page']
+        except Exception:
+            return []
+    left = pages(new_text)
+    gone = []
+    for src in pages(old_text):
+        if src in left:
+            left.remove(src)
+        else:
+            gone.append(src)
+    return gone
+
+
 EDIT_CHOICES = {
     'format':        (('pdf', 'epub', 'both'), 'pdf'),
     'front_matter':  (('full', 'title', 'copyright', 'none'), 'full'),
@@ -6554,6 +6654,7 @@ def project_edit(pid):
         took = set()           # file keys this request replaced (maybe under the same name)
         fresh = []             # files this request wrote, dropped if the book isn't saved
         saved = False
+        notices = []           # said once the book is saved (bug hunt 50.2, 50.10)
 
         # A manuscript upload is snapshotted, written and committed under the
         # manuscript lock: an editor save landing meanwhile (a Word book's
@@ -6571,6 +6672,7 @@ def project_edit(pid):
                 ext = _upload_ext(up)
                 data = _read_manuscript_upload(up, ext) if ext in MANUSCRIPT_EXTS else b''
                 why = ''
+                new_text = None        # the new manuscript as the book will read it
                 if ext not in MANUSCRIPT_EXTS:
                     why = "isn't a manuscript - use a .docx, .md or .txt file"
                 elif data is None:
@@ -6581,8 +6683,13 @@ def project_edit(pid):
                         f.write(data)
                     try:
                         # named as the book's own import will name them
-                        if not manuscript.import_docx(tmp, stem=pid).strip():
-                            why = 'has no text in it'
+                        rep = {}
+                        new_text = manuscript.import_docx(tmp, report=rep, stem=pid)
+                        # what the import couldn't keep is said, not hidden
+                        # behind "Project updated" (bug hunt 50.10)
+                        lost = manuscript.import_summary(rep)[1]
+                        if lost:
+                            notices.append(f'From the new Word manuscript: {lost}.')
                     except Exception:
                         why = "couldn't be read as a Word document"
                     finally:
@@ -6593,6 +6700,12 @@ def project_edit(pid):
                     if not text.strip():
                         why = 'is empty'
                     data = text.encode('utf-8')
+                    new_text = text
+                # nothing the book would print: a Word file of one empty
+                # Heading 1 imports as a bare `#`, and replaced a real draft
+                # (bug hunt 50.3)
+                if not why and new_text is not None and not _has_content(new_text):
+                    why = ('has no text in it' if ext == '.docx' else 'is empty')
                 if why:
                     problems.append(f'The manuscript was not replaced: “{up.filename}” {why}.')
                 else:
@@ -6600,9 +6713,19 @@ def project_edit(pid):
                     # the draft about to be replaced is the one most worth keeping —
                     # an upload here overwrites work that may exist nowhere else.
                     # The book as it is now: a save may have moved it to a new file
-                    snapshot_manuscript(pid, _project_manuscript_text(load_project(pid),
-                                                                      report_import=False),
-                                        reason='replaced', force=True)
+                    old_text = _project_manuscript_text(load_project(pid),
+                                                        report_import=False)
+                    snapshot_manuscript(pid, old_text, reason='replaced', force=True)
+                    # designed pages placed in the old draft and not in the new
+                    # one leave the book, unsaid (bug hunt 50.2)
+                    gone = _unplaced_pages(old_text, new_text or '')
+                    if gone:
+                        notices.append(
+                            'The new manuscript doesn’t place '
+                            + ('this designed page' if len(gone) == 1 else
+                               f'these {len(gone)} designed pages')
+                            + ' the old one did: ' + ', '.join(f'“{g}”' for g in gone)
+                            + '. Place them again in Page Plan; the old draft is in History.')
                     proj['manuscript_file'] = _replace_file(
                         pid, data, pid + ext, proj.get('manuscript_file', ''), stale, fresh,
                         avoid=(load_project(pid).get('manuscript_file'),))
@@ -6733,9 +6856,13 @@ def project_edit(pid):
         if problems:
             for msg in problems:
                 flash(msg)
+            for msg in notices:
+                flash(msg)
             flash('Everything else was saved.')
             return redirect(url_for('project_edit', pid=pid))
         flash('Project updated.')
+        for msg in notices:
+            flash(msg)
         # saved on the way to the writing page or the Wrap designer: go on there
         # (only to a page of this app)
         nxt = form.get('next', '')
@@ -7420,6 +7547,7 @@ def _build_project_with(pid, proj, preset, raw, meta, cover_path, started, creat
                 epub.build_epub(ms_parsed, preset,
                                 os.path.join(OUT_DIR, res['epub_name']),
                                 _with_print_pages(emeta, res.get('build_result')))
+                res['epub_cover_over'] = bool(emeta.get('cover_overflow'))
         except Exception as exc:
             logging.error('EPUB build failed: %s', traceback.format_exc())
             res['warnings'].append(f'EPUB build failed: {exc}')
@@ -7494,7 +7622,8 @@ def project_generate(pid):
     page_count, build_result = res['page_count'], res['build_result']
     out_name, epub_name, preset = res['out_name'], res['epub_name'], res['preset']
     bound     = (build_result or {}).get('interior_pages') or page_count
-    spec      = print_spec(bound, preset) if page_count else None
+    spec      = (print_spec(bound, preset, proj.get('print_retailer') or 'kdp',
+                            proj.get('print_binding')) if page_count else None)
     preflight = (_preflight(build_result, preset, bound, proj.get('print_paper'),
                             proj.get('print_binding'), proj.get('print_retailer'))
                  if build_result else None)
@@ -7506,9 +7635,12 @@ def project_generate(pid):
                            chapters=chapters, ms_path='',
                            ms_type=proj.get('manuscript_type', 'file'),
                            cover_path=res['cover_path'], from_project=pid, fmt=res['fmt'],
+                           from_created=proj.get('created') or '',
                            spec=spec, preflight=preflight, press=press,
-                           epub_preflight=_epub_preflight(epub_name, res['ms_parsed'],
-                                                          res['meta'], preset))
+                           epub_preflight=_epub_preflight(
+                               epub_name, res['ms_parsed'],
+                               dict(res['meta'], cover_overflow=res.get('epub_cover_over')),
+                               preset))
 
 
 @app.route('/project/<pid>/rebuild', methods=['POST'])
@@ -7541,12 +7673,21 @@ def project_rebuild(pid):
     if res['epub_name']:
         issues += issue_rows(_epub_checks(os.path.join(OUT_DIR, res['epub_name']),
                                           res['ms_parsed'], res['meta'], res['preset']))
+    # the same press check Regenerate shows: a press-ready PDF with live
+    # transparency went green here and red there
+    issues += issue_rows(_press_report(res['out_name'], res['build_result']) or [])
+    # The card's download links as the book now stores them: an edition the
+    # build no longer makes (Screen PDF switched off in another tab) has had
+    # its file name cleared, and its link has to go with it.
+    stored = {k: proj.get(f) or '' for k, f in (('pdf', 'last_pdf'),
+                                                 ('screen', 'last_screen_pdf'))}
     return jsonify(
         ok=True, pages=res['page_count'], warnings=res['warnings'],
         issues=[f"{c['label'].strip()}: {c['detail']}" for c in issues],
         pdf=url_for('download', fn=res['out_name']) if res['out_name'] else '',
         epub=url_for('download', fn=res['epub_name']) if res['epub_name'] else '',
         screen=url_for('download', fn=res['screen_name']) if res.get('screen_name') else '',
+        shelf={k: url_for('download', fn=v) if v else '' for k, v in stored.items()},
         thumb=url_for('project_thumb', pid=pid) if res['out_name'] else '')
 
 
@@ -7955,6 +8096,14 @@ def build_print_package(proj, scope='print'):
         # the author photo or logo on the back is printed art too, placed at the
         # width set under Send to print (a design measures its own pictures)
         back = '' if design else wmeta.get('cover_back_image')
+        if not design and not back and p.get('print_back_file'):
+            # set under Send to print, but the file has gone: the wrap prints
+            # without it, which nobody would notice until the proof came back
+            checks.append({'label': 'Back-cover picture', 'ok': False,
+                           'detail': ('The back-cover picture set under Send to print ('
+                                      + os.path.basename(str(p['print_back_file']))
+                                      + ') is missing, so it is left off the wrap - '
+                                      'upload it again or clear it')})
         if back:
             placed = wres.get('back_image_in')
             if placed:
@@ -8235,6 +8384,14 @@ def project_print_package(pid):
         scope = 'print'
     started = datetime.now().isoformat(timespec='microseconds')
     created = proj.get('created') or ''
+    # The page this came from names the book it showed: a results tab or shelf
+    # left open across a delete + a new book that took the same ID would
+    # otherwise package the new book under the old one's title.
+    sent = request.form.get('created')
+    if sent is not None and sent != created:
+        flash('That page was for a book that has since been deleted or replaced, '
+              'so nothing was packaged. Here is the shelf as it is now.')
+        return redirect(url_for('projects'))
     try:
         info = build_print_package(proj, scope)
     except PrintPackageError as exc:

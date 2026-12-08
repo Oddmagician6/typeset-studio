@@ -23,16 +23,13 @@ goes in where that takes one.
 import re
 
 FENCE_RE = re.compile(r'^\s*~~~(.*)$')
-# straight or curly quotes, as the book reads them (manuscript._ATTR_RE): a
-# straight-only reading missed `src=“map”` the book places
-_ATTR_RE = re.compile(
-    r'(\w+)=["“”]((?:(?!\s\w+=["“”]).)*?)["“”](?=\s+\w+=["“”]|\s*$)'
-    r'|(\w+)=["“”]([^"“”]*)["“”]')     # exactly manuscript._ATTR_RE
-
-
 def _attrs(text):
-    return {(m.group(1) or m.group(3)): (m.group(2) if m.group(1) else m.group(4))
-            for m in _ATTR_RE.finditer(text)}
+    """A fence's attributes as the book reads them (`manuscript.parse_attrs`):
+    straight or curly quotes, and a value's ` word\\="` read back as ` word="`.
+    A copy of the pattern kept here missed that, and Page Plan refused a
+    placement the typesetter read (bug hunt 49.13)."""
+    import manuscript
+    return manuscript.parse_attrs(text)
 _SIDES = {'right': 'right', 'recto': 'right', 'left': 'left', 'verso': 'left'}
 
 # Picture-book page counts (#75b-2): KDP prints no fewer than 24 pages; 32 is
@@ -160,10 +157,13 @@ def rename(text, old, new, key=lambda s: s):
             # quotes of the other kind: `src="The “Map” Page"`); written back
             # straight
             # (the last, as the reader takes the last of a repeated attribute)
-            ms = [m for m in _ATTR_RE.finditer(line) if (m.group(1) or m.group(3)) == 'src']
+            import manuscript
+            ms = [m for m in manuscript._ATTR_RE.finditer(line)
+                  if (m.group(1) or m.group(3)) == 'src']
             m = ms[-1] if ms else None
             if m:
-                lines[i] = line[:m.start()] + f'src="{new}"' + line[m.end():]
+                lines[i] = (line[:m.start()] + f'src="{manuscript.attr_value_md(new)}"'
+                            + line[m.end():])
                 changed = True
     return '\n'.join(lines) if changed else text
 
@@ -176,8 +176,9 @@ def join(items):
 
 def fence(src, side='any'):
     """A new page fence."""
+    import manuscript
     s = f' side="{side}"' if side in ('left', 'right') else ''
-    return f'~~~ page src="{src}"{s}\n~~~'
+    return f'~~~ page src="{manuscript.attr_value_md(src)}"{s}\n~~~'
 
 
 def readable(text, items=None):
@@ -209,7 +210,10 @@ def outline(text):
             # which part each piece is in: a page moved above a part marker
             # could take the part's other pages out of it (bug hunt 47.2)
             part = ch['part']
-            out.append(('=== part', part.get('number'), part.get('title')))
+            # and whether it has anything in it: a part left empty is kept
+            # now (bug hunt 52.6), so the marker alone no longer tells
+            out.append(('=== part', part.get('number'), part.get('title'),
+                        bool(ch.get('part_only'))))
         out.append((ch.get('title'), len(others)))
     return [o for o in out if o != (None, 0)]
 

@@ -2192,6 +2192,7 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
     canv.saveState()
 
     top = y0 + h - 0.9 * inch
+    ink = None                           # the lowest line drawn, for the warning
     if side == 'front':
         title = _up(meta.get('title') or '')
         if title:
@@ -2205,6 +2206,7 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
                 lines = _wrap_tracked(title, cf['display'], tsz, colw, 1.2)
             for ln in _break_overlong(lines, cf['display'], tsz, colw, 1.2):
                 _tracked_centre(canv, cx, top, ln, cf['display'], tsz, 1.2)
+                ink = top
                 top -= tsz + 4
             top -= 10
         body = ((meta.get('cover_jacket_blurb') or '').strip()
@@ -2238,7 +2240,6 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
                 pass
         body = meta.get('cover_author_bio') or ''
 
-    low = top
     if body:
         canv.setFillColor(_pal_color(tpl, 'ink'))
         yy = top
@@ -2251,7 +2252,7 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
                 # PDF text state, so the tracking set by the line above would
                 # still be in force and the flap copy would run past its fold
                 _tracked_left(canv, x0 + pad, yy, ln, cf['serif'], size, 0.0)
-                low = yy
+                ink = yy
                 yy -= lead
 
     st = tpl.get('studio', {})
@@ -2264,8 +2265,9 @@ def _paint_flap(canv, tpl, cf, meta, x0, y0, w, h, side):
     canv.restoreState()
     # Whether the copy ran past its room - into the imprint, or off the flap -
     # for the caller to warn about: the flap has no smaller size to fall back to
+    # (the title too: a long one with no copy under it ran off unwarned, 49.6)
     floor = y0 + (0.55 * inch + 12 if studio else 0.4 * inch)
-    return bool(body) and low - size * 0.25 < floor
+    return ink is not None and ink - size * 0.25 < floor
 
 
 def _depth(font, size):
@@ -2891,6 +2893,17 @@ class BlankMarker(Flowable):
     def draw(self): self.canv._is_blank = True
 
 
+class _BlankPara(Paragraph):
+    """A paragraph whose every page is blank of furniture: a part divider's
+    title, which a long one can run over two pages (bug hunt 52.4). ReportLab
+    builds the pieces of a split paragraph from its class, so each piece is
+    one too."""
+
+    def draw(self):
+        self.canv._is_blank = True
+        Paragraph.draw(self)
+
+
 class OpenerMarker(Flowable):
     width = height = 0
     def wrap(self, w, h): return (0, 0)
@@ -3288,6 +3301,69 @@ class ColumnRun(Flowable):
             c.restoreState()
 
 
+class _LeadSpan(Flowable):
+    """Headings in two columns (`lead`, a ColumnRun) that head a block set
+    across both columns (`flows`). They go over with the block when the
+    block can't start under them; otherwise they are set here as they are.
+
+    It measures each part at the page's real height. A KeepTogether did this
+    before: it measured the column run at unlimited height (and cached that
+    layout, so a run taller than the page could then no longer split: bug
+    hunt 49.1), and counted a kept figure's "split me" height as the
+    figure's own, sending a heading and figure that fit to the next page
+    (49.8)."""
+
+    _MIN_LEAD = 12.0          # what has to fit under the headings: a line or so
+
+    def __init__(self, lead, flows):
+        super().__init__()
+        self._lead, self._flows = lead, list(flows)
+
+    def wrap(self, aW, aH):
+        return aW, 0xffffff                  # it always splits: see split()
+
+    def _block_fits(self, aW, room):
+        """Whether the block's first real part starts in `room`."""
+        from reportlab.platypus.flowables import _listWrapOn
+        canv = self.canv
+        for f in self._flows:
+            if isinstance(f, KeepTogether):
+                h = _listWrapOn(f._content, aW, canv)[1]
+                trivial = False
+            else:
+                h = f.wrapOn(canv, aW, max(room, 0))[1]
+                trivial = h <= self._MIN_LEAD or isinstance(f, (Spacer, HRule))
+            h += f.getSpaceBefore()
+            if h <= room + _COL_EPS:
+                if not trivial:
+                    return True
+                room -= h
+                continue
+            if not isinstance(f, KeepTogether) and room > self._MIN_LEAD:
+                try:
+                    if len(f.splitOn(canv, aW, room)) >= 2:
+                        return True
+                except Exception:
+                    pass
+            return False
+        return True
+
+    def split(self, aW, aH):
+        lead = self._lead
+        lead.canv = self.canv
+        cols, rest = lead._plan(aW, aH)
+        frame = getattr(self, '_frame', None)
+        at_top = bool(getattr(frame, '_atTop', False))
+        if not rest:
+            used = max(c[1] for c in cols) if any(c[0] for c in cols) else 0.0
+            if self._block_fits(aW, aH - used - lead.getSpaceAfter()):
+                return [lead] + self._flows
+        if at_top:                    # a fresh page does no better: set it as it comes
+            return [lead] + self._flows
+        from reportlab.platypus.doctemplate import FrameBreak
+        return [FrameBreak(), lead] + self._flows
+
+
 class HRule(Flowable):
     """Thin horizontal rule for framing document blocks."""
     def __init__(self, color=(0.55, 0.55, 0.55), thickness=0.5):
@@ -3681,7 +3757,11 @@ class BookDoc(BaseDocTemplate):
         bleed = self._bleed_rect(1) if self._bleed else None
         _paint_gradient(canv, tpl.get('palette', {}), *(bleed or (0, 0, self._pw, self._ph)))
         _paint_background(canv, tpl, 0, 0, self._pw, self._ph, bleed=bleed)
-        _paint_cover_front(canv, tpl, cf, self.meta, 0, 0, self._pw, self._ph, bleed=bleed)
+        # copy cut short at the footer is said, as the wrap says it: the cover
+        # page, its proof and the ebook's cover dropped the warning (49.10)
+        if _paint_cover_front(canv, tpl, cf, self.meta, 0, 0, self._pw, self._ph,
+                              bleed=bleed):
+            getattr(self, '_cover_flags', {})['over'] = True
 
     def handle_pageBegin(self):
         """Reset the page's markers, then shrink the frame if notes go at the foot.
@@ -3754,6 +3834,11 @@ class BookDoc(BaseDocTemplate):
     def _outline(self, canv, title, level):
         """Add a PDF bookmark for the current page at `level` (0 = top)."""
         if not title:
+            # no bookmark, but what was open at this level or under it ends
+            # here: an untitled, unnumbered chapter left the chapter before
+            # open, and its `##` was bookmarked under that one (52.9)
+            while self._ol_stack and self._ol_stack[-1][0] >= level:
+                self._ol_stack.pop()
             return
         # A skipped level is closed up (a ### with no ## sits right under its
         # chapter), and what follows at the same asked-for level is its
@@ -7254,11 +7339,15 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
             heads = []
             if pd.get('show_number', True):
                 label = _num_label(pd.get('number_format', 'Part {n}'), ch_part_num)
-                heads.append(Paragraph(_esc_markup(label), st['part_num']))
+                heads.append(_BlankPara(_esc_markup(label), st['part_num']))
                 heads.append(Spacer(1, 0.15 * inch))
             if ch_part.get('title'):
                 # titles are plain text: `The <Tide>` prints as written
-                heads.append(Paragraph(_esc_markup(ch_part['title']), st['part_title']))
+                # every page the divider reaches is the divider's: the marker
+                # above blanks only the first, and a title run over to a
+                # second printed a folio and the chapter before's running
+                # head (bug hunt 52.4)
+                heads.append(_BlankPara(_esc_markup(ch_part['title']), st['part_title']))
             # as with a chapter opener, the sink leaves room for the number and
             # title under it: a sink near 1 left the divider page blank and set
             # them on the next one (bug hunt 40.4)
@@ -7273,19 +7362,52 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
             sink_pts = max(0.0, min(sink_pts, text_h - need - 2.0))
             # the bookmark before the title: after it, a title long enough to
             # run over two pages was bookmarked on its last (bug hunt 42.7)
-            story.append(OutlineMarker(_esc_markup(
+            mark = OutlineMarker(_esc_markup(
                 ch_part.get('title') or _num_label(pd.get('number_format', 'Part {n}'),
-                                                   ch_part_num))))
+                                                   ch_part_num)))
+            # the divider's page in the ebook's page list (block -2: the part
+            # before chapter idx). Left out, its folio went to the chapter
+            # before it (bug hunt 52.7)
+            mark._ts_pos = (idx, -2)
+            story.append(mark)
             story.append(Spacer(1, sink_pts))
             story.extend(heads)
             current_part_num = ch_part_num
             need_break = True
+            if ch.get('part_only'):
+                # a part with nothing in it (52.6): its divider is all of it.
+                # The marker lists the part in the contents, on its page
+                story.append(TocMarker(idx, None, ch_part, label=''))
+                continue
+
+        # a chapter with no heading at all that opens on a designed page (a
+        # picture book, #75b): no opener space, so the page can start right
+        # where the chapter does rather than after a blank one
+        art = _chapter_art(preset, avail_w, text_h)
+        art_pos = chapter_art_position(preset)
+        _blocks = ch.get('blocks') or []
+        _first = (_blocks[0][2] if _blocks and _blocks[0][0] == 'doc_block'
+                  and len(_blocks[0]) >= 3 else {})
+        # ... or on a figure with a page of its own (bug hunt 42.1, 52.1):
+        # the opener's sink took it over to the next page, leaving an empty
+        # page as folio 1, with the chapter's bookmark and links on it
+        _plate = _first.get('_type') == 'figure' and bool(figure_full(_first))
+        bare = (not ch['title'] and not ch.get('byline') and not ch.get('tagline')
+                and not art
+                and not (c.get('show_number', True) and _numbers[idx - 1] is not None)
+                and (_first.get('_type') == 'page' or _plate))
+        _lead = (SideBreak('any') if _plate else _render_page_block(_first, preset)[0]) \
+            if bare else None
 
         # --- chapter break ---
         # only a page with something on it: a chapter ending in a full-page
         # figure has broken already, and a second break left an empty page
         # with a running head and folio before the next chapter (48.3)
-        if c['start'] == 'recto' and rhs:
+        if (c['start'] == 'recto' and rhs
+                and not (bare and getattr(_lead, 'side', 'any') != 'any')):
+            # (a designed page that says its own side takes it: a recto break
+            # before a spread's left half added a blank page, and the
+            # spread's own break a second one - bug hunt 52.3)
             story.append(RectoBreak())
         elif need_break and _page_open(story):
             story.append(PageBreak())
@@ -7297,29 +7419,10 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
         _toc_at = len(story)
         story.append(TocMarker(idx, ch.get('title'), ch.get('part'),
                                label=_esc_markup(_label)))
-        # chapter-opening art: over the number, or under the title/byline
-        art = _chapter_art(preset, avail_w, text_h)
-        art_pos = chapter_art_position(preset)
-        # a chapter with no heading at all that opens on a designed page (a
-        # picture book, #75b): no opener space, so the page can start right
-        # here rather than after a blank one (the frame is still at its top)
-        _blocks = ch.get('blocks') or []
-        _first = (_blocks[0][2] if _blocks and _blocks[0][0] == 'doc_block'
-                  and len(_blocks[0]) >= 3 else {})
-        # ... or on a full-bleed plate (bug hunt 42.1): the opener's sink took
-        # the plate over to the next page, leaving an empty page as folio 1,
-        # with the chapter's bookmark and links on it
-        _plate = (_first.get('_type') == 'figure' and figure_full(_first) == 'bleed'
-                  and bool(preset.get('_bleed') or preset.get('_screen')))
-        bare = (not ch['title'] and not ch.get('byline') and not ch.get('tagline')
-                and not art
-                and not (c.get('show_number', True) and _numbers[idx - 1] is not None)
-                and (_first.get('_type') == 'page' or _plate))
         if bare:
             # the designed page's side break goes first, so the chapter's
             # marker and link target land on it, not on a blank page before it
-            story.insert(_toc_at, SideBreak('any') if _plate
-                         else _render_page_block(_first, preset)[0])
+            story.insert(_toc_at, _lead)
             if _anchors[idx - 1]:
                 story.append(AnchorMark(_anchors[idx - 1]))
         else:
@@ -7331,7 +7434,15 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
             if c.get('show_number', True) and _numbers[idx - 1] is not None:
                 need += st['chap_num'].leading + 0.12 * inch
             if ch['title']:
-                need += st['chap_title'].leading
+                # all of it: a title that wraps doesn't leave one line behind,
+                # so room for one took a two-line title over to the next page
+                # and the contents and bookmark pointed at the page before
+                # (bug hunt 52.2)
+                try:
+                    _tp = Paragraph(_esc_markup(ch['title']), st['chap_title'])
+                    need += max(_tp.wrap(avail_w, text_h)[1], st['chap_title'].leading)
+                except Exception:
+                    need += st['chap_title'].leading
             if art and art_pos == 'above':
                 # the art over the number is on the opener too: room for it
                 # alone took the heading over to the next page, and the
@@ -7428,9 +7539,13 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
                         fl.fn_ch = idx      # in two columns too (45.2)
                 flows = _pos_flows(flows, idx, bi)
                 if lead:
-                    flows = [KeepTogether([_column_run(lead, preset)] + list(flows))]
+                    flows = [_LeadSpan(_column_run(lead, preset), flows)]
                 page_story.extend(flows)
                 flush_next = True
+                # it opened the chapter as a block in a column does: the
+                # paragraph after it, taken for the opening one, had no page
+                # list mark, and its folio led back to the figure (52.8)
+                opened = True
                 continue
             if kind == 'scene':
                 sb = preset['scene_break']
@@ -7560,6 +7675,7 @@ def _build_toc(entries, body_start, avail_w, preset, fonts, st):
     except (TypeError, ValueError):
         depth = 1
     part = None                       # the part of the chapter last listed
+    listed = True                     # whether that chapter has a line
 
     for e, folio in zip(entries, _toc_folios(entries, body_start)):
         level = e.get('heading')
@@ -7570,7 +7686,10 @@ def _build_toc(entries, body_start, avail_w, preset, fonts, st):
             # a heading inside a chapter, indented a step per level under it
             label   = _esc_markup(e['title'])
             folio_s = str(folio)
-            indent  = (0.18 * inch if part else 0) + (level - 1) * 0.18 * inch
+            # under a chapter with no line of its own (untitled, unnumbered)
+            # a step less: indented as a child, it read as the chapter
+            # before's (bug hunt 52.9)
+            indent  = (0.18 * inch if part else 0) + (level - (1 if listed else 2)) * 0.18 * inch
             lw      = stringWidth(e['title'] + '  ', font, size)
             fw      = stringWidth('  ' + folio_s, font, size)
             n_dots  = max(3, int((avail_w - indent - lw - fw)
@@ -7589,7 +7708,8 @@ def _build_toc(entries, body_start, avail_w, preset, fonts, st):
                 part['number'])), toc_pt))
             last_part = part
 
-        if not e.get('title') and not e.get('label'):
+        listed = bool(e.get('title') or e.get('label'))
+        if not listed:
             # no title and no number: a part's own pages before its first
             # chapter (bug hunt 47.2) - the part line stands for them
             continue
@@ -7793,7 +7913,7 @@ def rgb_usage(path):
             ops += len(_RGB_OP_RE.findall(page.read_contents().decode('latin-1')))
         for xref in range(1, doc.xref_length()):
             try:
-                obj = doc.xref_object(xref, compressed=True) or ''
+                obj = _pdf_obj(doc, xref)
             except Exception:
                 continue
             if '/Image' in obj and '/DeviceRGB' in obj:
@@ -7831,6 +7951,14 @@ def _strip_pdf_strings(obj):
     return ''.join(out)
 
 
+def _pdf_obj(doc, xref):
+    """An object's source with its literal strings emptied: the scanners look
+    for names (`/DeviceRGB`, `/SMask`), and a title holding those words
+    counted as an RGB gradient or a soft mask (bug hunt 49.14)."""
+    obj = doc.xref_object(xref, compressed=True) or ''
+    return _strip_pdf_strings(obj) if '(' in obj else obj
+
+
 def live_transparency(path):
     """How many things in a PDF are see-through: graphics states with an
     opacity under 1 and pictures with a soft mask. ReportLab writes a state
@@ -7843,12 +7971,12 @@ def live_transparency(path):
     with fitz.open(path) as doc:
         for xref in range(1, doc.xref_length()):
             try:
-                obj = doc.xref_object(xref, compressed=True) or ''
+                obj = _pdf_obj(doc, xref)
             except Exception:
                 continue
             if '/Image' in obj and re.search(r'/SMask\s+\d', obj):
                 n += 1
-            elif any(float(v) < 0.999 for v in _ALPHA_RE.findall(_strip_pdf_strings(obj))
+            elif any(float(v) < 0.999 for v in _ALPHA_RE.findall(obj)
                      if v.count('.') <= 1 and v != '.'):
                 n += 1
     return n
@@ -7922,7 +8050,7 @@ def press_check(path, colour=False):
                 bad_box.append(page.number + 1)
         for xref in range(1, doc.xref_length()):
             try:
-                obj = doc.xref_object(xref, compressed=True) or ''
+                obj = _pdf_obj(doc, xref)
             except Exception:
                 continue
             if '/Image' in obj and '/DeviceRGB' in obj:
@@ -8636,10 +8764,13 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
     fn_cites = _note_cites(manuscript['chapters']) if foot_notes else {}
     fn_flow = _footnote_flowables(manuscript['chapters'], preset, fonts, st)         if foot_notes else {}
 
+    cover_flags = {}
+
     def _make_doc(path):
         doc = BookDoc(path, preset, meta, head_font, cover=cover,
                       bleed=BLEED_IN * inch if bleed_on else 0,
                       title=meta.get('title', ''), author=meta.get('author', ''))
+        doc._cover_flags = cover_flags
         doc._fn_reserve, doc._fn_assign, doc._fn_flow = fn_reserve, fn_assign, fn_flow
         doc._fn_cites = fn_cites
         if press:
@@ -8861,6 +8992,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         'colour':         colour,              # a colour interior's press PDF (#75b)
         'screen':         bool(screen),
         'has_cover':      cover is not None,
+        'cover_overflow': bool(cover_flags.get('over')),
         'bleed':          bleed_on,
         # figures asking for the paper's edge in a print book without bleed,
         # set inside the margins instead
@@ -8905,7 +9037,8 @@ def pages_to_edge(ms, meta, preset):
     out = []
     for name in page_blocks(ms):
         d = wrap_design.find_page(meta.get('page_designs') or [], name)
-        if d is not None and name not in out                 and wrap_design.reaches_edge(d, wrap_design.design_geometry(d, tw, th)):
+        if d is not None and name not in out and wrap_design.reaches_edge(
+                d, wrap_design.design_geometry(d, tw, th)):
             out.append(name)
     return out
 

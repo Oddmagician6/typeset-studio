@@ -589,7 +589,9 @@
             img.src = json.image;
             img.style.display = 'block';
             ph.style.display = 'none';
-            status.textContent = 'Updated ' + new Date().toLocaleTimeString();
+            // copy cut short at the footer is said here too (bug hunt 49.10)
+            var warns = (json.warnings || []).join(' ');
+            status.textContent = (warns ? warns + ' ' : '') + 'Updated ' + new Date().toLocaleTimeString();
           } else {
             status.textContent = json.error || 'Preview failed.';
           }

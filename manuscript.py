@@ -87,8 +87,9 @@ def upper_for(text, lang):
     return 'Ή'.join(_greek_caps(s) for s in parts)
 
 
-# A standalone `ή`, precomposed (U+03AE or the oxia U+1F75) after NFC.
-_GREEK_OR = re.compile('(?<![\\ẁ-ͯ])[ήή](?![\\ẁ-ͯ])')
+# A standalone `ή`, precomposed (U+03AE or the oxia U+1F75) after NFC, or
+# already a capital `Ή` (U+0389, U+1FCB): it lost its accent too (49.9).
+_GREEK_OR = re.compile('(?<![\\ẁ-ͯ])[ήήΉΉ](?![\\ẁ-ͯ])')
 
 
 def _greek_caps(text):
@@ -1087,10 +1088,28 @@ def parse_markdown(raw, smartquotes=True):
                'note_defs': {}}
         if part_tail and title is None and not byline:
             unnumbered = True           # a part's text before its first heading
+            if part_tail == 'ended':
+                # it was the end of the chapter before until 1.16.6: it takes
+                # no `#chapter-N` of its own, so links keep their place (49.4)
+                cur['part_text'] = True
         part_tail = False
         if unnumbered:
             cur['unnumbered'] = True
         chapters.append(cur)
+
+    def own_part():
+        # a part marker nothing followed before the next marker (or the end):
+        # stored only when a chapter took it, `=== North` then `=== South`
+        # lost North's divider, and a last marker was dropped (bug hunt
+        # 52.6). It gets a chapter of its own with nothing in it - its
+        # divider, and no opener page, number or link name of its own
+        nonlocal cur, part_tail
+        if part_tail and cur is None and current_part is not None:
+            tail = part_tail
+            new_chapter(None)
+            cur['part_only'] = True
+            cur = None
+            part_tail = tail
 
     tag_ok = False                         # the line after `# Title` may be `#> …`
 
@@ -1140,6 +1159,7 @@ def parse_markdown(raw, smartquotes=True):
             m_part = PART_RE.match(line)
             if m_part:
                 flush_para()
+                own_part()
                 part_number += 1
                 part_title = m_part.group(1).strip() or None
                 current_part = {'title': part_title, 'number': part_number}
@@ -1149,10 +1169,12 @@ def parse_markdown(raw, smartquotes=True):
                 # marker in Page Plan) lost its divider (bug hunt 47.2). Text
                 # with no heading of its own opens an untitled, unnumbered
                 # chapter: the part's own pages, with no "Chapter N" made up
+                # A marker on the first line counts too: its text took "Chapter
+                # 1", and a blank line above the marker changed that (49.7)
+                part_tail = 'ended' if chapters else 'lead'
                 if cur is not None:
                     flush_note()
                     cur = None
-                    part_tail = True
                 continue
 
         # ~~~ fence — toggle doc-block mode; optional type + attrs on opening line
@@ -1190,7 +1212,10 @@ def parse_markdown(raw, smartquotes=True):
             # it closed the block, and the block's own closing fence then
             # opened a new one that swallowed the next chapter. `\# …` is a
             # line that starts `# ` in the same way.
-            if line[:1] == _BSL and (DOCBLOCK_RE.match(line[1:]) or CHAPTER_RE.match(line[1:])):
+            # Any other guarded marker (`\## Example`, `\* * *`) reads as itself
+            # too: a centred Word line typed `## Example` printed its guard
+            # (bug hunt 50.12).
+            if line[:1] == _BSL and _is_block_line(line[1:]):
                 line = line[1:]
             if block_type == 'statblock':
                 sb_lines.append(line)
@@ -1228,8 +1253,21 @@ def parse_markdown(raw, smartquotes=True):
         unclosed.append((block_line, block_type or 'block'))
         close_block()
     flush_para()
+    own_part()
 
-    chapters = [c for c in chapters if c['blocks'] or c['title']]
+    # an empty chapter goes - unless it is all its part has (a blank line
+    # after a last `=== Coda` opens one): then it stands for the part (52.6)
+    full = {id(c.get('part')) for c in chapters if c['blocks'] or c['title']}
+    kept, shown = [], set()
+    for c in chapters:
+        if not (c['blocks'] or c['title'] or c.get('part_only')):
+            if not c.get('part') or id(c['part']) in full or id(c['part']) in shown:
+                continue
+            c['part_only'] = c['unnumbered'] = True
+        if c.get('part'):
+            shown.add(id(c['part']))
+        kept.append(c)
+    chapters = kept
     note_issues = []
     for n, c in enumerate(chapters, 1):
         for kind, labels in _number_notes(c).items():
@@ -1318,7 +1356,7 @@ def chapter_anchors(chapter, idx):
     The positional form is always present, so a chapter with no title (or a
     title that slugs to nothing) can still be linked to.
     """
-    names = [f'chapter-{idx}']
+    names = [f'chapter-{idx}'] if idx is not None else []
     slug = slugify(chapter.get('title') or '')
     if slug and slug not in names:
         names.append(slug)
@@ -1339,11 +1377,22 @@ def book_anchors(chapters):
     # Every positional `chapter-N` is reserved up front: a first chapter
     # titled "Chapter 2" took `chapter-2` as its slug and the real second
     # chapter's positional name became `chapter-2-2`.
-    taken, out, nxt = {f'chapter-{i}' for i in range(1, len(chapters) + 1)}, [], {}
-    for idx, ch in enumerate(chapters, 1):
+    # A part's untitled text after a chapter (`part_text`) has no position:
+    # until 1.16.6 it ended the chapter before, and numbering it moved every
+    # later chapter's `#chapter-N` on by one (bug hunt 49.4).
+    pos, p = [], 0
+    for i, ch in enumerate(chapters):
+        # nor a part with nothing in it (52.6): it has no page of its own
+        if (ch.get('part_text') and i) or ch.get('part_only'):
+            pos.append(None)
+        else:
+            p += 1
+            pos.append(p)
+    taken, out, nxt = {f'chapter-{i}' for i in range(1, p + 1)}, [], {}
+    for idx, ch in zip(pos, chapters):
         names = []
         for k, name in enumerate(chapter_anchors(ch, idx)):
-            if k and name in taken:
+            if (k or idx is None) and name in taken:
                 n = nxt.get(name, 2)
                 while f'{name}-{n}' in taken:
                     n += 1
@@ -1472,8 +1521,8 @@ def _emph(runs, plain=False):
     if '\n' not in md and ('**' in md or '__' in md):
         try:
             import doc_model
-            want = doc_model._coalesce([{'text': r.text, 'bold': bool(r.bold),
-                                         'italic': bool(r.italic), 'link': ''}
+            want = doc_model._coalesce([{'text': r.text, 'bold': _run_flag(r, 'bold'),
+                                         'italic': _run_flag(r, 'italic'), 'link': ''}
                                         for r in runs if r.text])
             def marks(rs):
                 # the styling of each visible character: a space moved outside
@@ -1489,6 +1538,29 @@ def _emph(runs, plain=False):
     return md
 
 
+def _run_flag(r, attr):
+    """Whether a run is bold (or italic) as Word shows it: set on the run, or
+    else by its character style (Strong, Emphasis) and the styles that one is
+    based on. Read off the run alone, a phrase styled Emphasis came in plain
+    (bug hunt 50.14)."""
+    val = getattr(r, attr, None)
+    if val is not None:
+        return bool(val)
+    try:
+        rpr = r._r.rPr
+        if rpr is None or rpr.rStyle is None:
+            return False
+        st, seen = r.style, 0
+        while st is not None and seen < 20:
+            v = getattr(st.font, attr, None)
+            if v is not None:
+                return bool(v)
+            st, seen = st.base_style, seen + 1
+    except Exception:
+        pass
+    return False
+
+
 def _emph_spans(runs):
     # Word splits one styled phrase into several runs at will (an edit, a
     # spell-check), and `*a**b*` reads back with a stray asterisk, so runs
@@ -1497,7 +1569,7 @@ def _emph_spans(runs):
     for r in runs:
         if not r.text:
             continue
-        key = (bool(r.bold), bool(r.italic))
+        key = (_run_flag(r, 'bold'), _run_flag(r, 'italic'))
         if spans and spans[-1][0] == key:
             spans[-1][1] += r.text
         else:
@@ -1567,18 +1639,30 @@ def _notes_map(doc):
     from docx.oxml import parse_xml
     from docx.text.paragraph import Paragraph
 
+    # The parts the document's relationships name as its notes, whatever they
+    # are called: found by filename alone, a generator's `chapter-notes.xml`
+    # was missed and every citation dropped (bug hunt 50.5). The usual names
+    # still count, for a file whose relationships are damaged.
+    found = []
     try:
-        parts = list(doc.part.package.iter_parts())
+        for rel in doc.part.rels.values():
+            kind = rel.reltype.rsplit('/', 1)[-1]
+            if kind in ('footnotes', 'endnotes') and not rel.is_external:
+                found.append((rel.target_part, kind[:-1]))
     except Exception:
-        return {}
+        pass
+    try:
+        for part in doc.part.package.iter_parts():
+            name = str(getattr(part, 'partname', ''))
+            kind = ('footnote' if name.endswith('/footnotes.xml')
+                    else 'endnote' if name.endswith('/endnotes.xml') else '')
+            if kind and not any(p is part for p, _k in found):
+                found.append((part, kind))
+    except Exception:
+        pass
 
     out = {}
-    for part in parts:
-        name = str(getattr(part, 'partname', ''))
-        kind = ('footnote' if name.endswith('/footnotes.xml')
-                else 'endnote' if name.endswith('/endnotes.xml') else '')
-        if not kind:
-            continue
+    for part, kind in found:
         try:
             root = parse_xml(part.blob)
         except Exception:
@@ -1636,7 +1720,63 @@ def _para_md(p, report, notes=None, plain=False):
             chunks.append(_emph(pending, plain))
             pending.clear()
 
+    # Word's HYPERLINK field (a link made by a macro, a converter or an older
+    # Word) holds its address in the field's code, not in a w:hyperlink: its
+    # words came in as plain text, the address lost and not counted (bug hunt
+    # 50.13). Open fields, innermost last.
+    fields = []
+
+    def field_mark(mark):
+        if mark.kind == 'begin':
+            fields.append({'instr': mark.instr, 'result': False, 'url': None, 'runs': []})
+        elif mark.kind == 'instr':
+            if fields and not fields[-1]['result']:
+                fields[-1]['instr'] += mark.instr
+        elif mark.kind == 'separate':
+            if fields:
+                f = fields[-1]
+                f['result'] = True
+                f['url'] = _field_link(f['instr'])
+                if f['url'] is not None:
+                    flush_runs()
+        elif mark.kind == 'end' and fields:
+            f = fields.pop()
+            if f['url'] is None or not f['result']:
+                return
+            text = _emph(f['runs'], plain)
+            if not text:
+                return
+            md = None if plain else _link_md(text, f['url'])
+            flush_runs()
+            if md:
+                report['links_kept'] += 1
+                chunks.append(md)
+            else:
+                if not plain:
+                    report['links'] += 1
+                chunks.append(text)
+
+    def link_field():
+        for f in reversed(fields):
+            if f['result'] and f['url'] is not None:
+                return f
+        return None
+
     for item in parts:
+        if isinstance(item, _FieldMark):
+            field_mark(item)
+            continue
+        marks = _run_fields(item) if not isinstance(item, _Hyperlink) else []
+        for mark in marks:
+            field_mark(mark)
+        if marks and not item.text:
+            continue
+        if fields and not fields[-1]['result']:
+            continue                             # a field's code, not on the page
+        target = link_field()
+        if target is not None and not isinstance(item, _Hyperlink):
+            target['runs'].append(item)
+            continue
         if isinstance(item, _Hyperlink):
             flush_runs()
             text = _emph(item.runs, plain)
@@ -1661,6 +1801,8 @@ def _para_md(p, report, notes=None, plain=False):
             flush_runs()
             for ref in refs:
                 chunks.append(_note_ref(ref, notes, report))
+    while link_field() is not None:              # a link field the paragraph ends in
+        field_mark(_FieldMark('end'))
     flush_runs()
     return ''.join(chunks) or _fallback(p.text)
 
@@ -1685,6 +1827,8 @@ def _inner_items(p):
     from docx.text.run import Run
     from docx.text.hyperlink import Hyperlink
 
+    from docx.oxml.ns import qn
+
     def walk(el, parent):
         for child in el:
             name = _local(child)
@@ -1692,9 +1836,57 @@ def _inner_items(p):
                 yield Run(child, parent)
             elif name == 'hyperlink':
                 yield Hyperlink(child, parent)
+            elif name == 'fldSimple':
+                # its result, bracketed as a complex field's is (see _para_md)
+                yield _FieldMark('begin', child.get(qn('w:instr')) or '')
+                yield _FieldMark('separate')
+                yield from walk(child, parent)
+                yield _FieldMark('end')
             elif name in _RUN_WRAPPERS:
                 yield from walk(child, parent)
     return walk(p._p, p)
+
+
+class _FieldMark:
+    """Where a Word field starts, turns from its code to its result, or ends,
+    among a paragraph's runs. No words of its own."""
+    text = ''
+
+    def __init__(self, kind, instr=''):
+        self.kind, self.instr = kind, instr
+
+
+_HYPERLINK_FIELD_RE = re.compile(
+    r'^\s*HYPERLINK\s+(?:"([^"]*)"|(\S+))?((?:\s+\\[a-z](?:\s+"[^"]*"|\s+\S+)?)*)\s*$', re.I)
+
+
+def _field_link(instr):
+    """The address of a HYPERLINK field's code (`HYPERLINK "url" \\l "spot"`),
+    or None if the field is another kind."""
+    m = _HYPERLINK_FIELD_RE.match(instr or '')
+    if not m:
+        return None
+    url = m.group(1) if m.group(1) is not None else (m.group(2) or '')
+    spot = re.search(r'\\l\s+(?:"([^"]*)"|(\S+))', m.group(3) or '')
+    if spot:
+        url += '#' + (spot.group(1) if spot.group(1) is not None else spot.group(2))
+    return url
+
+
+def _run_fields(run):
+    """The field marks inside one run, in order: a complex field is spelled
+    out across runs as fldChar begin, instrText..., separate, result, end."""
+    out = []
+    for el in run._r:
+        name = _local(el)
+        if name == 'fldChar':
+            from docx.oxml.ns import qn
+            kind = el.get(qn('w:fldCharType'))
+            if kind in ('begin', 'separate', 'end'):
+                out.append(_FieldMark(kind))
+        elif name == 'instrText':
+            out.append(_FieldMark('instr', el.text or ''))
+    return out
 
 
 def _para_plain(p):
@@ -1720,7 +1912,9 @@ def _body_items(doc):
     def boxes(p_el, parent):
         # a box drawn twice (DrawingML and its VML fallback) is read once
         for tx in p_el.iter(qn('w:txbxContent')):
-            if any(_local(a) == 'Fallback' for a in tx.iterancestors()):
+            # (and one deleted with tracked changes on is not there: 50.1)
+            if any(_local(a) in ('Fallback',) + _RUN_SKIPPED
+                   for a in tx.iterancestors()):
                 continue
             for el in tx:
                 if _local(el) == 'p':
@@ -1824,6 +2018,44 @@ def _numbering_starts(doc):
     return out
 
 
+def _numbering_restarts(doc):
+    """{(numId, level): n} where a level says when it starts again
+    (`w:lvlRestart`): after an item at a level above n (1-based), 0 never.
+    A level that doesn't say starts again under every new parent."""
+    from docx.oxml.ns import qn
+    try:
+        root = doc.part.numbering_part.element
+    except Exception:
+        return {}
+    abstract = {}
+    for an in root.findall(qn('w:abstractNum')):
+        lv = {}
+        for lvl in an.findall(qn('w:lvl')):
+            el = lvl.find(qn('w:lvlRestart'))
+            try:
+                lv[int(lvl.get(qn('w:ilvl')) or 0)] = int(el.get(qn('w:val')))
+            except (TypeError, ValueError, AttributeError):
+                pass
+        abstract[an.get(qn('w:abstractNumId'))] = lv
+    out = {}
+    for num in root.findall(qn('w:num')):
+        ref = num.find(qn('w:abstractNumId'))
+        for level, n in abstract.get(ref.get(qn('w:val')) if ref is not None else None,
+                                     {}).items():
+            out[(num.get(qn('w:numId')), level)] = n
+    return out
+
+
+def _restarted(counts, restarts, num_id, ilvl):
+    """Forget the deeper levels an item at `ilvl` starts again: all of them,
+    unless a level's `w:lvlRestart` says otherwise (0: it carries on counting
+    across parents, and clearing it printed 1 where Word prints 3 - bug hunt
+    50.7)."""
+    for k in [k for k in counts if k[0] == num_id and k[1] > ilvl]:
+        if ilvl < restarts.get(k, k[1]):
+            del counts[k]
+
+
 def _note_ref(ref, notes, report):
     """A `[^label]` marker for one Word note, registering its text for output.
 
@@ -1892,7 +2124,8 @@ def _para_images(p, stem, report):
         for a in el.iterancestors():
             if a is p._p:
                 return True
-            if _local(a) in ('Fallback', 'txbxContent'):
+            # nor a picture deleted with tracked changes on (bug hunt 50.1)
+            if _local(a) in ('Fallback', 'txbxContent') + _RUN_SKIPPED:
                 return False
         return True
     blips = [b for b in p._p.iter(qn('a:blip')) if own(b)]
@@ -1993,7 +2226,13 @@ def _row_cells(row, report, notes=None, stem='', figs=None):
     the wrong column), a cell merged down from the row above is blank (its
     text was repeated on every row it spans), and the grid positions a row
     skips at its start are blank too."""
-    out = [''] * (getattr(row, 'grid_cols_before', 0) or 0)
+    # as wide as the grid at most, like a span below: a damaged row skipping
+    # millions of columns filled memory (bug hunt 50.4)
+    try:
+        before = int(getattr(row, 'grid_cols_before', 0) or 0)
+    except (TypeError, ValueError):
+        before = 0
+    out = [''] * min(max(0, before), DOCX_MAX_COLS)
     for tc in row._tr.tc_lst:
         if tc.vMerge == 'continue':
             text = ''
@@ -2076,6 +2315,47 @@ def _word_heading(style):
     return int(m.group(1)) if m else 0
 
 
+def _outline_level(pr):
+    """A paragraph properties element's `w:outlineLvl`, 1-based, or None
+    (Word's 9 is body text: 0)."""
+    from docx.oxml.ns import qn
+    if pr is None:
+        return None
+    el = pr.find(qn('w:outlineLvl'))
+    if el is None:
+        return None
+    try:
+        n = int(el.get(qn('w:val')))
+    except (TypeError, ValueError):
+        return None
+    return n + 1 if 0 <= n < 9 else 0
+
+
+def _para_level(p):
+    """A Word paragraph's heading level, 1-based, or 0 for body text: from its
+    style's name (Heading 2, Title), else from the outline level the paragraph
+    or its style (or a style it is based on) sets. A custom or localised
+    chapter style (`Kapitel`, outline level 1) came in as body text (bug hunt
+    50.8)."""
+    st = getattr(p, 'style', None)
+    lvl = _word_heading(((st.name if st is not None else '') or '').lower())
+    if lvl:
+        return lvl
+    try:
+        own = _outline_level(p._p.pPr)
+        if own is not None:
+            return own
+        seen = 0
+        while st is not None and seen < 20:
+            got = _outline_level(st.element.pPr)
+            if got is not None:
+                return got
+            st, seen = st.base_style, seen + 1
+    except Exception:
+        pass
+    return 0
+
+
 def _top_heading_level(body):
     """(level, title) — the Word heading level that starts a chapter, and the
     paragraph that is the book's own title, or None.
@@ -2090,8 +2370,7 @@ def _top_heading_level(body):
     """
     heads = []
     for p in body:
-        st = getattr(p, 'style', None)
-        lvl = _word_heading(((st.name if st is not None else '') or '').lower())
+        lvl = _para_level(p) if hasattr(p, '_p') else 0
         if lvl and (getattr(p, 'text', '') or '').strip():
             heads.append((lvl, p))
     if not heads:
@@ -2106,11 +2385,11 @@ def _top_heading_level(body):
     return top, None
 
 
-def _heading_level(style, top):
+def _heading_level(p, top):
     """The Markdown heading level (1 = `#`, up to 4 = `####`) of a Word
-    paragraph style, counting from the document's top level, or 0 for body
+    paragraph, counting from the document's top level, or 0 for body
     text. Levels below `####` are set as `####`: the convention stops there."""
-    lvl = _word_heading(style)
+    lvl = _para_level(p)
     if not lvl:
         return 0
     return max(1, min(4, lvl - top + 1))
@@ -2158,6 +2437,26 @@ def import_docx(path, report=None, stem=None, save_images=True):
         _SAVE_IMAGES.reset(token)
 
 
+def _space_page_breaks(doc):
+    """A hard page or column break inside a paragraph read as nothing, and
+    `north`/break/`gate` came in as `northgate` (bug hunt 50.6). It is a space
+    here: the break itself isn't kept, the words stay apart. (Only this
+    import's copy of the document is changed.)"""
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+    try:
+        brs = [br for br in doc.element.body.iter(qn('w:br'))
+               if br.get(qn('w:type')) in ('page', 'column')]
+    except Exception:
+        return
+    for br in brs:
+        t = OxmlElement('w:t')
+        t.text = ' '
+        t.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+        br.addprevious(t)
+        br.getparent().remove(br)
+
+
 def _import_docx(path, report, stem):
     from docx import Document
     from docx.table import Table
@@ -2167,6 +2466,7 @@ def _import_docx(path, report, stem):
 
     _check_docx_size(path)
     doc = Document(path)
+    _space_page_breaks(doc)
     # pictures are named for the file: a caller importing a temporary copy
     # names the real one, so the same pictures aren't saved again
     stem = _slug(stem or os.path.splitext(os.path.basename(path))[0])
@@ -2244,6 +2544,7 @@ def _import_docx(path, report, stem):
         body = list(doc.paragraphs)
     numbering = _numbering_formats(doc)
     starts = _numbering_starts(doc)
+    restarts = _numbering_restarts(doc)
     list_counts = {}        # numId -> items so far at the top level of that list
 
     top_level, title_para = _top_heading_level(body)
@@ -2261,7 +2562,7 @@ def _import_docx(path, report, stem):
         # A document with no Normal style (made by a tool, not by Word) gives
         # an unstyled paragraph no style at all; it is body text.
         style = ((p.style.name if p.style is not None else '') or '').lower()
-        level = _heading_level(style, top_level)
+        level = _heading_level(p, top_level)
         if item is title_para or level == 1:
             # a chapter starts here: the outgoing chapter's notes go out first,
             # so a note on this heading belongs to the chapter it heads (it was
@@ -2280,14 +2581,26 @@ def _import_docx(path, report, stem):
         text = _guard(_one_line(raw))
 
         images = _para_images(p, stem, rep)
-        if images:
-            flush_all()
+        # (an empty one is no heading: its picture stands alone, as before)
+        heading = (item is title_para or bool(level)) and bool(text)
+
+        def put_images():
+            nonlocal fig_caption_at
+            fig_caption_at = None
             for fn, alt in images:
                 rep['figures'] += 1
                 alt_attr = f' alt={_attr_quoted(alt)}' if alt else ''   # 35.13
                 out.extend(['', f'~~~ figure src="{fn}"{alt_attr}', ''])
                 fig_caption_at = len(out) - 1     # the blank line is the caption slot
                 out.extend(['~~~', ''])
+
+        # A picture anchored to a heading goes after it, in the chapter or
+        # section it heads, where the caption under the heading finds it: put
+        # first, it ended the chapter before and its caption became prose
+        # (bug hunt 50.9).
+        if images and not heading:
+            flush_all()
+            put_images()
             if not text:
                 continue                          # image-only paragraph
 
@@ -2295,7 +2608,7 @@ def _import_docx(path, report, stem):
             out[fig_caption_at] = text            # caption belongs to the figure
             fig_caption_at = None
             continue
-        if text:
+        if text and not heading:
             fig_caption_at = None
 
         if item is title_para:
@@ -2303,6 +2616,7 @@ def _import_docx(path, report, stem):
             rep['chapters'] += 1
             out.extend(['', '#* ' + escape_title_pipes(
                 _one_line(_para_md(p, rep, None, plain=True))), ''])
+            put_images()
             continue
         if level == 1:
             flush_all()                       # (its notes went out above)
@@ -2312,11 +2626,13 @@ def _import_docx(path, report, stem):
             # and a pipe in it is the title's, not a byline separator
             out.extend(['', '# ' + escape_title_pipes(
                 _one_line(_para_md(p, rep, None, plain=True))), ''])
+            put_images()
             continue
         if level:
             flush_all()
             rep['subheads'] += 1
             out.extend(['', '#' * level + ' ' + text, ''])
+            put_images()
             continue
         if not text:
             # an empty numbered item still takes its number: Word prints the
@@ -2329,8 +2645,7 @@ def _import_docx(path, report, stem):
                 if list_buf and list_key == key:
                     flush_list()
                 list_counts[key] = list_counts.get(key, 0) + 1
-                for k in [k for k in list_counts if k[0] == num_id and k[1] > ilvl]:
-                    del list_counts[k]
+                _restarted(list_counts, restarts, num_id, ilvl)
             continue
         try:
             centred = p.alignment is not None and 'CENTER' in str(p.alignment)
@@ -2388,8 +2703,8 @@ def _import_docx(path, report, stem):
                 list_start = starts.get(key, 1) + list_counts.get(key, 0)
             if num_id:
                 list_counts[key] = list_counts.get(key, 0) + 1
-                for k in [k for k in list_counts if k[0] == num_id and k[1] > ilvl]:
-                    del list_counts[k]        # a deeper level restarts under a new parent
+                # a deeper level restarts under a new parent, as a rule
+                _restarted(list_counts, restarts, num_id, ilvl)
             rep['lists'] += 1
             list_buf.append(text)
             continue
@@ -2573,6 +2888,16 @@ def _imp_boxes(lines, rep):
             # the heading is the box's label ("Read Aloud", "Read Aloud: The
             # Inn"), so it stays as written, as the title
             title = lines[i].strip().lstrip('#').strip().strip('*').strip()
+            # a note cited in the heading: in the title attribute its marker
+            # was never numbered and the note was lost (bug hunt 50.11), so it
+            # goes to the end of the box's first paragraph
+            refs = re.findall(r'\[\^[^\]\s]+\]', title)
+            if refs:
+                title = re.sub(r'\s*\[\^[^\]\s]+\]', '', title).strip().strip('*').strip()
+                if paras:
+                    paras[0] = paras[0] + ''.join(refs)
+                else:
+                    paras = [''.join(refs)]
             header = '~~~ readaloud' + (f' title={_attr_quoted(title)}' if title else '')
             rep['readalouds'] = rep.get('readalouds', 0) + 1
         else:

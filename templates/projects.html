@@ -130,6 +130,7 @@
               <button class="btn btn-sm" type="submit">Regenerate</button>
             </form>
             <form class="inline-form" method="post" action="{{ url_for('project_print_package', pid=item.id) }}">
+              <input type="hidden" name="created" value="{{ p.created or '' }}">
               <button class="btn btn-sm" type="submit" name="scope" value="print"
                       title="Press-ready interior + cover wrap, zipped for the printer">Send to print</button>
               <button class="btn btn-sm" type="submit" name="scope" value="publish"
@@ -284,9 +285,13 @@
               if (j.epub) links.appendChild(link(j.epub, 'EPUB'));
               // the card's own download links follow the new edition, or they
               // went on handing out the old one until the page was reloaded
-              [['pdf', j.pdf], ['screen', j.screen]].forEach(function (pair) {
-                var a = card.querySelector('a[data-last="' + pair[0] + '"]');
-                if (a && pair[1]) a.href = pair[1];
+              // - and an edition the book no longer makes loses its link
+              var shelf = j.shelf || {pdf: j.pdf, screen: j.screen};
+              ['pdf', 'screen'].forEach(function (key) {
+                var a = card.querySelector('a[data-last="' + key + '"]');
+                if (!a) return;
+                if (shelf[key]) a.href = shelf[key];
+                else a.remove();
               });
               // a book built for the first time swaps its letter for page 1
               var thumb = card.querySelector('.thumb');

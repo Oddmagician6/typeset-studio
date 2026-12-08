@@ -308,6 +308,7 @@ def words_html(design, g, fonts, shift_x=0.0, page_w=None):
     # its layer as a z-index, so the page looks as it did.
     texts = []
     for z, el in enumerate(design.get('elements', []), start=1):
+        el = W.coerce_numbers(el)                # "0.5" saved as text draws (49.3)
         if not isinstance(el, dict) or el.get('type') != 'text' or el.get('hidden') \
                 or el.get('font') not in fonts or not str(el.get('text', '')) \
                 or W.bad_numbers(el):            # left off the picture too (48.5)
