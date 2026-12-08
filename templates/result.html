@@ -84,6 +84,7 @@
         {% endif %}
         {% if from_project %}
           <form method="post" action="{{ url_for('project_print_package', pid=from_project) }}" style="margin:0;display:flex;gap:10px">
+            <input type="hidden" name="created" value="{{ from_created or '' }}">
             <button class="btn" type="submit" name="scope" value="print"
                     title="Press-ready interior + cover wrap, zipped for the printer">Send to print</button>
             <button class="btn" type="submit" name="scope" value="publish"
@@ -97,7 +98,7 @@
       <div class="head">Print spec — {{ spec.page_count }} pages</div>
       <div class="body">
         <div class="col">
-          <h4>Spine width</h4>
+          <h4>Spine width — {{ spec.spine_for }}</h4>
           <table>
             {% for key, label in spec.paper.items() %}
             <tr><td>{{ label }}</td><td>{{ spec.spines[key] }}"</td></tr>

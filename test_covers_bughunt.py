@@ -227,7 +227,7 @@ check('a proof with a cover leaf (cover + its blank inside) counts two pages few
       r['interior_pages'] == r['page_count'] - 2, (r['page_count'], r['interior_pages']))
 spec = A.print_spec(25, P)
 check('a 25-page spine is 26 pages thick',
-      all(abs(v - round(26 * A._PAPER[k]['ppi'], 3)) < 1e-9 for k, v in spec['spines'].items()),
+      all(abs(v - round(26 * A._PAPER[k]['ppi'], 4)) < 1e-9 for k, v in spec['spines'].items()),
       spec['spines'])
 
 import shutil

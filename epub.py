@@ -1014,9 +1014,14 @@ def _page_html(paras, attrs):
         src = (attrs.get('src', '') or '').strip()
         return [f'  <p class="figure-missing">[missing page design: {html.escape(src)}]</p>']
     own = ' '.join(t for _, t in paras if t)
-    alt = html.escape(_strip_tags(own) if own else (words or f'Page: {name}'), quote=True)
+    text = _strip_tags(own) if own else words
+    alt = html.escape(text or f'Page: {name}', quote=True)
+    # a page of pictures with no description gets its name read out rather
+    # than nothing - but that says nothing about the picture, so it is marked
+    # for the EPUB check to flag as undescribed
+    mark = '' if text else ' data-alt="page-name"'
     return ['  <figure class="figure figure-full designed-page">',
-            f'    <img src="{href}" alt="{alt}"/>',
+            f'    <img src="{href}" alt="{alt}"{mark}/>',
             '  </figure>']
 
 
@@ -1633,6 +1638,7 @@ def check(path):
         # --- every content document must actually parse ---
         docs = [i for i in items.values() if i['type'] == 'application/xhtml+xml']
         broken, ids, imgs, no_alt, gone, no_page = [], {}, 0, [], [], []
+        named = []
         for d in docs:
             name = full(d['href'])
             if name not in infos:
@@ -1667,6 +1673,8 @@ def check(path):
                     continue
                 if not (img.getAttribute('alt') or '').strip():
                     no_alt.append(img.getAttribute('src') or '?')
+                elif img.getAttribute('data-alt') == 'page-name':
+                    named.append(img.getAttribute('src') or '?')
         add('Content documents', not broken,
             f'{len(docs)} documents, all well-formed XHTML'
             if not broken else 'Not well-formed: ' + '; '.join(broken[:3]))
@@ -1716,6 +1724,11 @@ def check(path):
             add('Image alt text', not no_alt,
                 f'All {imgs} images carry alt text' if not no_alt else
                 f'{len(no_alt)} of {imgs} images have no alt text: ' + ', '.join(no_alt[:3]))
+        if named:
+            add('Page design descriptions', False,
+                f'{len(named)} designed page(s) are pictures with no words to read out, '
+                'so a screen reader hears only the page name: ' + ', '.join(named[:3])
+                + ' - write a description inside the page placement')
 
         # --- internal links must land somewhere ---
         dangling = []

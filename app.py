@@ -1771,6 +1771,21 @@ def _epub_checks(path, ms=None, meta=None, preset=None):
         gone = engine.page_background_missing(preset or {})
         if gone:
             checks.append(_background_check(gone, 'are drawn'))
+    if ms is not None and preset and not fixed_epub.wanted(meta):
+        # the style's own pictures: the builder leaves the chapter art out and
+        # sets the scene glyph in place of its picture, so the file holds no
+        # "missing image" note for the check above to find
+        art = engine.chapter_art_src(preset)
+        path = engine._figure_asset_path(art) if art else None
+        if art and ms.get('chapters') and (not path or engine.picture_unreadable(path)):
+            checks.append({'label': 'Chapter art', 'ok': False, 'detail': (
+                f'The style\u2019s chapter-opening picture {os.path.basename(art)} isn\u2019t '
+                'in the figure library, or can\u2019t be read, so the chapters open without '
+                'it - upload it on the Figures page, or pick another in the style')})
+        scene = engine.scene_image_missing(preset)
+        if scene and any(b[0] == 'scene' for ch in ms.get('chapters', [])
+                         for b in ch.get('blocks', [])):
+            checks += _missing_checks(scene_image=scene)
     if ms is not None and meta is not None:
         # a placed design whose picture or font has gone renders without it,
         # yet as a whole picture - the file alone reads as complete (35.10)
@@ -1818,18 +1833,32 @@ def _cover_jpeg_size(path):
         return None
 
 
-def print_spec(page_count, preset):
-    """Return a dict of spine widths and minimum inside-margin info for the result page."""
+def print_spec(page_count, preset, retailer=None, binding=None):
+    """Return a dict of spine widths and minimum inside-margin info for the result page.
+
+    With a book's printer and binding (a project's results), the spines are
+    worked out as Send to print and the wrap work them out - IngramSpark's
+    barcode page bound in, a case's boards added - and the table says for what.
+    Without them (a one-off build) they are a paperback's, and say so.
+    """
     inside    = preset['margins']['inside']
     kdp_min   = _min_inside(page_count, _KDP_MARGINS)
     ingram_min = _min_inside(page_count, _INGRAM_MARGINS)
+    retailer = retailer if retailer in WRAP_RETAILERS else None
+    binding = binding if binding in ('paperback', 'hardcover', 'jacket') else 'paperback'
+    bound = bound_pages(retailer or 'kdp', page_count)
+    board = HARDCOVER['board'] if binding in ('hardcover', 'jacket') else 0.0
+    what = {'paperback': 'paperback', 'hardcover': 'hardcover (boards included)',
+            'jacket': 'dust jacket (boards included)'}[binding]
     return {
         'page_count': page_count,
         'inside':     round(inside, 3),
         # an odd count is bound with a blank on the back of its last leaf, so
         # the spine is that leaf thicker - as the wrap and Send to print have it
-        'spines':     {k: round((page_count + page_count % 2) * v['ppi'], 3)
+        'spines':     {k: round(bound * v['ppi'] + board, 4)
                        for k, v in _PAPER.items()},
+        'spine_for':  (f'{WRAP_RETAILERS[retailer]["label"]} {what}' if retailer
+                       else what),
         'paper':      {k: v['label'] for k, v in _PAPER.items()},
         'kdp_min':    kdp_min,
         'ingram_min': ingram_min,
@@ -7593,7 +7622,8 @@ def project_generate(pid):
     page_count, build_result = res['page_count'], res['build_result']
     out_name, epub_name, preset = res['out_name'], res['epub_name'], res['preset']
     bound     = (build_result or {}).get('interior_pages') or page_count
-    spec      = print_spec(bound, preset) if page_count else None
+    spec      = (print_spec(bound, preset, proj.get('print_retailer') or 'kdp',
+                            proj.get('print_binding')) if page_count else None)
     preflight = (_preflight(build_result, preset, bound, proj.get('print_paper'),
                             proj.get('print_binding'), proj.get('print_retailer'))
                  if build_result else None)
@@ -7605,6 +7635,7 @@ def project_generate(pid):
                            chapters=chapters, ms_path='',
                            ms_type=proj.get('manuscript_type', 'file'),
                            cover_path=res['cover_path'], from_project=pid, fmt=res['fmt'],
+                           from_created=proj.get('created') or '',
                            spec=spec, preflight=preflight, press=press,
                            epub_preflight=_epub_preflight(
                                epub_name, res['ms_parsed'],
@@ -7642,12 +7673,21 @@ def project_rebuild(pid):
     if res['epub_name']:
         issues += issue_rows(_epub_checks(os.path.join(OUT_DIR, res['epub_name']),
                                           res['ms_parsed'], res['meta'], res['preset']))
+    # the same press check Regenerate shows: a press-ready PDF with live
+    # transparency went green here and red there
+    issues += issue_rows(_press_report(res['out_name'], res['build_result']) or [])
+    # The card's download links as the book now stores them: an edition the
+    # build no longer makes (Screen PDF switched off in another tab) has had
+    # its file name cleared, and its link has to go with it.
+    stored = {k: proj.get(f) or '' for k, f in (('pdf', 'last_pdf'),
+                                                 ('screen', 'last_screen_pdf'))}
     return jsonify(
         ok=True, pages=res['page_count'], warnings=res['warnings'],
         issues=[f"{c['label'].strip()}: {c['detail']}" for c in issues],
         pdf=url_for('download', fn=res['out_name']) if res['out_name'] else '',
         epub=url_for('download', fn=res['epub_name']) if res['epub_name'] else '',
         screen=url_for('download', fn=res['screen_name']) if res.get('screen_name') else '',
+        shelf={k: url_for('download', fn=v) if v else '' for k, v in stored.items()},
         thumb=url_for('project_thumb', pid=pid) if res['out_name'] else '')
 
 
@@ -8056,6 +8096,14 @@ def build_print_package(proj, scope='print'):
         # the author photo or logo on the back is printed art too, placed at the
         # width set under Send to print (a design measures its own pictures)
         back = '' if design else wmeta.get('cover_back_image')
+        if not design and not back and p.get('print_back_file'):
+            # set under Send to print, but the file has gone: the wrap prints
+            # without it, which nobody would notice until the proof came back
+            checks.append({'label': 'Back-cover picture', 'ok': False,
+                           'detail': ('The back-cover picture set under Send to print ('
+                                      + os.path.basename(str(p['print_back_file']))
+                                      + ') is missing, so it is left off the wrap - '
+                                      'upload it again or clear it')})
         if back:
             placed = wres.get('back_image_in')
             if placed:
@@ -8336,6 +8384,14 @@ def project_print_package(pid):
         scope = 'print'
     started = datetime.now().isoformat(timespec='microseconds')
     created = proj.get('created') or ''
+    # The page this came from names the book it showed: a results tab or shelf
+    # left open across a delete + a new book that took the same ID would
+    # otherwise package the new book under the old one's title.
+    sent = request.form.get('created')
+    if sent is not None and sent != created:
+        flash('That page was for a book that has since been deleted or replaced, '
+              'so nothing was packaged. Here is the shelf as it is now.')
+        return redirect(url_for('projects'))
     try:
         info = build_print_package(proj, scope)
     except PrintPackageError as exc:
