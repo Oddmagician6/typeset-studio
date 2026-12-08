@@ -770,10 +770,21 @@ def print_page_marks(chapters, print_pages, key=None):
         except (TypeError, ValueError):
             return {}, []
         if not (1 <= idx <= len(chapters)) \
-                or not (-1 <= bi < len(chapters[idx - 1].get('blocks') or [])) \
+                or not (-2 <= bi < len(chapters[idx - 1].get('blocks') or [])) \
                 or folio in seen:
             return {}, []
         seen.add(folio)
+        ch = chapters[idx - 1]
+        part = ch.get('part')
+        if bi == -2 or ch.get('part_only'):
+            # block -2 is the part divider before the chapter (bug hunt 52.7),
+            # in its own document; a part with nothing in it has no other
+            prev = chapters[idx - 2].get('part') if idx > 1 else None
+            if not part or (prev and prev.get('number') == part.get('number')):
+                return {}, []
+            marks.setdefault(idx, {}).setdefault(-2, []).append(folio)
+            pages.append((folio, f'part{part["number"]:03d}.xhtml#page{folio}'))
+            continue
         marks.setdefault(idx, {}).setdefault(bi, []).append(folio)
         pages.append((folio, f'chapter{idx:03d}.xhtml#page{folio}'))
     return marks, pages
@@ -868,11 +879,14 @@ def _toc_page_xhtml(chapters, preset):
     return _xhtml('Contents', body)
 
 
-def _part_xhtml(part_num, title, preset):
+def _part_xhtml(part_num, title, preset, page_marks=None):
     pd       = preset.get('part_divider', {})
     show_num = pd.get('show_number', True)
     num_fmt  = pd.get('number_format', 'Part {n}')
     body = '<div class="part-page">\n'
+    if page_marks:
+        # the print page the divider is on (bug hunt 52.7)
+        body += _page_break_html(page_marks) + '\n'
     if show_num:
         body += ('  <p class="part-num">'
                  f'{_text_to_html(_num_label(num_fmt, part_num))}</p>\n')
@@ -2299,6 +2313,8 @@ def _build_epub(manuscript, preset, out_path, meta):
                                     'type': 'application/xhtml+xml'})
             spine_items.append(pid)
             current_part_num = ch_part_num
+        if ch.get('part_only'):
+            continue            # no chapter document: its divider is all of it (52.6)
         manifest_items.append({'id': f'ch{idx:03d}', 'href': f'chapter{idx:03d}.xhtml',
                                 'type': 'application/xhtml+xml'})
         spine_items.append(f'ch{idx:03d}')
@@ -2364,8 +2380,11 @@ def _build_epub(manuscript, preset, out_path, meta):
             ch_part_num = ch_part['number'] if ch_part else None
             if ch_part_num is not None and ch_part_num != current_part_num:
                 zf.writestr(f'OEBPS/part{ch_part_num:03d}.xhtml',
-                            _part_xhtml(ch_part_num, ch_part.get('title') or '', preset))
+                            _part_xhtml(ch_part_num, ch_part.get('title') or '', preset,
+                                        page_marks=(page_marks.get(idx) or {}).get(-2)))
                 current_part_num = ch_part_num
+            if ch.get('part_only'):
+                continue        # its divider is all of it (52.6)
             zf.writestr(f'OEBPS/chapter{idx:03d}.xhtml',
                         _chapter_xhtml(idx, ch, preset, figures=fig_href,
                                        number=_numbers[idx - 1],

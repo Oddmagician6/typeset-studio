@@ -1097,6 +1097,20 @@ def parse_markdown(raw, smartquotes=True):
             cur['unnumbered'] = True
         chapters.append(cur)
 
+    def own_part():
+        # a part marker nothing followed before the next marker (or the end):
+        # stored only when a chapter took it, `=== North` then `=== South`
+        # lost North's divider, and a last marker was dropped (bug hunt
+        # 52.6). It gets a chapter of its own with nothing in it - its
+        # divider, and no opener page, number or link name of its own
+        nonlocal cur, part_tail
+        if part_tail and cur is None and current_part is not None:
+            tail = part_tail
+            new_chapter(None)
+            cur['part_only'] = True
+            cur = None
+            part_tail = tail
+
     tag_ok = False                         # the line after `# Title` may be `#> …`
 
     for i, line in enumerate(lines):
@@ -1145,6 +1159,7 @@ def parse_markdown(raw, smartquotes=True):
             m_part = PART_RE.match(line)
             if m_part:
                 flush_para()
+                own_part()
                 part_number += 1
                 part_title = m_part.group(1).strip() or None
                 current_part = {'title': part_title, 'number': part_number}
@@ -1156,11 +1171,10 @@ def parse_markdown(raw, smartquotes=True):
                 # chapter: the part's own pages, with no "Chapter N" made up
                 # A marker on the first line counts too: its text took "Chapter
                 # 1", and a blank line above the marker changed that (49.7)
-                part_tail = 'lead'
+                part_tail = 'ended' if chapters else 'lead'
                 if cur is not None:
                     flush_note()
                     cur = None
-                    part_tail = 'ended'
                 continue
 
         # ~~~ fence — toggle doc-block mode; optional type + attrs on opening line
@@ -1239,8 +1253,21 @@ def parse_markdown(raw, smartquotes=True):
         unclosed.append((block_line, block_type or 'block'))
         close_block()
     flush_para()
+    own_part()
 
-    chapters = [c for c in chapters if c['blocks'] or c['title']]
+    # an empty chapter goes - unless it is all its part has (a blank line
+    # after a last `=== Coda` opens one): then it stands for the part (52.6)
+    full = {id(c.get('part')) for c in chapters if c['blocks'] or c['title']}
+    kept, shown = [], set()
+    for c in chapters:
+        if not (c['blocks'] or c['title'] or c.get('part_only')):
+            if not c.get('part') or id(c['part']) in full or id(c['part']) in shown:
+                continue
+            c['part_only'] = c['unnumbered'] = True
+        if c.get('part'):
+            shown.add(id(c['part']))
+        kept.append(c)
+    chapters = kept
     note_issues = []
     for n, c in enumerate(chapters, 1):
         for kind, labels in _number_notes(c).items():
@@ -1355,7 +1382,8 @@ def book_anchors(chapters):
     # later chapter's `#chapter-N` on by one (bug hunt 49.4).
     pos, p = [], 0
     for i, ch in enumerate(chapters):
-        if ch.get('part_text') and i:
+        # nor a part with nothing in it (52.6): it has no page of its own
+        if (ch.get('part_text') and i) or ch.get('part_only'):
             pos.append(None)
         else:
             p += 1

@@ -210,7 +210,10 @@ def outline(text):
             # which part each piece is in: a page moved above a part marker
             # could take the part's other pages out of it (bug hunt 47.2)
             part = ch['part']
-            out.append(('=== part', part.get('number'), part.get('title')))
+            # and whether it has anything in it: a part left empty is kept
+            # now (bug hunt 52.6), so the marker alone no longer tells
+            out.append(('=== part', part.get('number'), part.get('title'),
+                        bool(ch.get('part_only'))))
         out.append((ch.get('title'), len(others)))
     return [o for o in out if o != (None, 0)]
 
