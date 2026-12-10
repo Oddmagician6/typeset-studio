@@ -2403,6 +2403,7 @@ def _new_report():
             'notes': 0,        # Word footnotes/endnotes imported as endnotes
             'notes_lost': 0,   # a reference whose note text could not be read
             'breaks': 0,       # paragraphs whose manual line breaks were kept
+            'page_breaks': 0,  # Word page/section breaks set as scene breaks
             'images_failed': 0}
 
 
@@ -2457,6 +2458,60 @@ def _space_page_breaks(doc):
         br.getparent().remove(br)
 
 
+def _page_starts(items):
+    """The body items a hard page break or a new-page section break puts on a
+    new page: `pageBreakBefore`, a page break before a paragraph's words or
+    after them (or alone in an empty paragraph), and a section break that
+    starts the next section on a new, odd or even page. The manuscript has no
+    page break inside a chapter, so these became nothing and two passages ran
+    together (bug hunt 50.6); the import sets a scene break there. A break
+    between words in one paragraph is a space (`_space_page_breaks`)."""
+    from docx.oxml.ns import qn
+    marks, pending = set(), False
+    for item in items:
+        el = getattr(item, '_p', None)
+        if el is None:
+            el = getattr(item, '_tbl', None)
+            if el is not None and pending:
+                marks.add(el)
+                pending = False
+            continue
+        if any(_local(a) == 'txbxContent' for a in el.iterancestors()):
+            continue                     # a text box's words, not the page's
+        ppr = el.find(qn('w:pPr'))
+        if ppr is not None:
+            pbb = ppr.find(qn('w:pageBreakBefore'))
+            if pbb is not None and pbb.get(qn('w:val'), 'true') not in ('0', 'false', 'off'):
+                pending = True
+        seen_text = False               # words before the latest page break
+        after = False                   # words after it
+        for node in el.iter():
+            name = _local(node)
+            if name in ('txbxContent', 'pPr') or any(
+                    _local(a) in _RUN_SKIPPED + ('Fallback', 'txbxContent')
+                    for a in node.iterancestors() if a is not el):
+                continue
+            if name == 'br' and node.get(qn('w:type')) == 'page':
+                if not seen_text:
+                    pending = True       # before the words: this one moves
+                after = False
+            elif ((name == 't' and (node.text or '').strip())
+                  or name in ('drawing', 'pict', 'object', 'sym')):
+                if pending:
+                    marks.add(el)
+                    pending = False
+                seen_text = after = True
+        if seen_text and not after:
+            pending = True               # after the words: the next one moves
+        sect = ppr.find(qn('w:sectPr')) if ppr is not None else None
+        if sect is not None:
+            kind = sect.find(qn('w:type'))
+            kind = kind.get(qn('w:val')) if kind is not None else 'nextPage'
+            if kind in ('nextPage', 'oddPage', 'evenPage'):
+                pending = True
+    return marks
+
+
 def _import_docx(path, report, stem):
     from docx import Document
     from docx.table import Table
@@ -2466,6 +2521,10 @@ def _import_docx(path, report, stem):
 
     _check_docx_size(path)
     doc = Document(path)
+    try:
+        page_starts = _page_starts(_body_items(doc))
+    except Exception:
+        page_starts = set()
     _space_page_breaks(doc)
     # pictures are named for the file: a caller importing a temporary copy
     # names the real one, so the same pictures aren't saved again
@@ -2549,7 +2608,30 @@ def _import_docx(path, report, stem):
 
     top_level, title_para = _top_heading_level(body)
 
+    def page_break(item):
+        """A scene break where Word starts a new page inside a chapter: not
+        before a heading (it starts its own page or section), not at the
+        top of a chapter, not next to a scene break already there."""
+        el = getattr(item, '_p', None)
+        if el is None:
+            el = getattr(item, '_tbl', None)
+        if el is None or el not in page_starts:
+            return
+        if not isinstance(item, Table) and (item is title_para
+                                            or _heading_level(item, top_level)):
+            return
+        if not isinstance(item, Table) and SCENE_BREAK_RE.match(
+                _one_line(_para_plain(item))):
+            return
+        flush_all()
+        last = next((ln for ln in reversed(out) if ln.strip()), '')
+        if not last or last.startswith('#') or last == '* * *':
+            return
+        rep['page_breaks'] = rep.get('page_breaks', 0) + 1
+        out.extend(['', '* * *', ''])
+
     for item in body:
+        page_break(item)
         if isinstance(item, Table):
             # every buffer, not just quotes: whatever is still buffered came
             # *before* this table in the document and must be emitted first
@@ -2947,6 +3029,10 @@ def import_summary(rep):
     if rep.get('breaks'):
         got.append(f"{rep['breaks']} passage" + ('s' if rep['breaks'] != 1 else '')
                    + ' with kept line breaks')
+    if rep.get('page_breaks'):
+        n = rep['page_breaks']
+        got.append(f"{n} Word page break" + ('s' if n != 1 else '')
+                   + ' (as scene breaks)')
     if rep.get('statblocks'):
         got.append(f"{rep['statblocks']} stat block" + ('s' if rep['statblocks'] != 1 else ''))
     if rep.get('readalouds'):

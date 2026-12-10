@@ -89,7 +89,11 @@ def test_plate_opener():
     check('42.1 the text follows on the next page', first_text[:1] == [1], first_text)
     check('42.1 the chapter link lands on the plate', link_pages(d) and
           all(t == 0 for _, t in link_pages(d)), link_pages(d))
-    check('42.1 the chapter bookmark too', toc and toc[0][2] == 1, toc)
+    # an untitled chapter with its number hidden has no bookmark of its own
+    # since 52.11 (it used to be "Chapter 1", on the plate): none lands
+    # before the chapter that has one
+    check('42.1 no bookmark names the hidden number',
+          toc and [t for _lv, t, _pg in toc] == ['Two'], toc)
 
 
 # ---------------------------------------------------------------- 42.4, 42.7
