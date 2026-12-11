@@ -8,6 +8,23 @@ line here.
 
 ---
 
+## 1.16.8 — 11 December 2026
+
+A bug-fix release: the items left open after round twelve of the bug hunt.
+
+### Fixed
+
+- With chapter numbers hidden, the contents, bookmarks and running heads
+  show only the chapter's title, in the PDF and the ebook alike (they used
+  to say "Chapter 1" in one and "Section 1" in the other). A chapter with
+  no title and a hidden number is left out of the contents.
+- A page or section break in a Word file, between two passages, imports as
+  a scene break instead of being dropped, and the import report counts them.
+- Preflight warns when a designed page's art stops short of the bleed.
+- Preflight names letters that a page design's fonts, or the front and back
+  matter's fonts, can't draw.
+- Preflight flags low-resolution pictures placed on designed pages.
+
 ## 1.16.7 — 8 December 2026
 
 A bug-fix release: round twelve of the bug hunt, covering what changed in
