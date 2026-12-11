@@ -1559,6 +1559,16 @@ def _preflight(build_result, preset, page_count, paper=None, binding=None, retai
             'detail': ('Built with bleed: each page runs 0.125" past the trim on its '
                        'outer edge, top and bottom. Choose "bleed" when you upload the '
                        'interior')})
+    # designed-page art that stops at the trim: the page bleeds, the art
+    # doesn't (bug hunt 51.2)
+    for name, short in build_result.get('pages_bleed_short') or []:
+        checks.append({
+            'label': 'Bleed', 'ok': False,
+            'detail': (f'“{name}”: {", ".join(short[:4])}'
+                       + (f' (+{len(short) - 4} more)' if len(short) > 4 else '')
+                       + ' reach the trim but stop short of the bleed, so a white sliver '
+                         'may show where the cut wanders. Stretch them out to the edge of '
+                         'the sheet in the page designer')})
     wanted = build_result.get('bleed_wanted') or []
     if wanted:
         checks.append({

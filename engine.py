@@ -540,7 +540,7 @@ def _face_cmap(name):
         return None
 
 
-def text_glyphs_missing(manuscript, fonts, head_font=None):
+def text_glyphs_missing(manuscript, fonts, head_font=None, meta=None):
     """Characters of the book's text that its body face has no letter for, and
     of its chapter titles that the heading face lacks: ReportLab draws the
     face's empty glyph (a box, or nothing), and the font checks only asked
@@ -561,6 +561,10 @@ def text_glyphs_missing(manuscript, fonts, head_font=None):
         for n in ch.get('notes') or []:
             add(body, n.get('text') if isinstance(n, dict) else str(n))
     _ms_map_texts(chapters, lambda t, _ch: (add(body, t), t)[1])
+    # the front and back matter pages (a Foreword, say) are set in the body
+    # face too, and were never read (bug hunt 51.3)
+    for _sec in _matter.present(meta or {}):
+        add(body, (meta or {}).get(_sec['key']) or '')
     missing = set()
     for chars, face in ((body, fonts.get('regular')), (heads, head_font or fonts.get('regular'))):
         cmap = _face_cmap(face)
@@ -5278,6 +5282,10 @@ class DesignedPage(Flowable):
                 c.translate(-dx, -b)
                 wrap_design.draw_elements(c, self.design, g, g['wrap_h'] * inch, live=live)
                 drawn = True
+                # its pictures go into the resolution check with the figures:
+                # a 300 px picture across the page passed (bug hunt 51.8)
+                for path, w_in, h_in in wrap_design.placed_images(self.design, g):
+                    _note_figure_dpi(c, path, os.path.basename(path), w_in * inch, h_in * inch)
             except Exception:
                 logging.exception('Drawing page design %s failed', self.label)
             finally:
@@ -7413,9 +7421,12 @@ def _build_story(manuscript, preset, meta, fonts, st, head_font,
             story.append(PageBreak())
         need_break = True
 
+        # hidden chapter numbers stay hidden in the contents, bookmarks and
+        # running head too: an untitled chapter is left out of them, as the
+        # ebook does, rather than called "Chapter 1" (bug hunt 52.11)
         _label = ch.get('title') or (
             _num_label(c.get('number_format', 'Chapter {n}'), _numbers[idx - 1])
-            if _numbers[idx - 1] is not None else '')
+            if c.get('show_number', True) and _numbers[idx - 1] is not None else '')
         _toc_at = len(story)
         story.append(TocMarker(idx, ch.get('title'), ch.get('part'),
                                label=_esc_markup(_label)))
@@ -8983,7 +8994,7 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
                                and not meta.get('cover_template_data') else '',
         'cover_glyphs_missing': (cover_glyphs_missing(meta, cover['fonts'])
                                  if cover and cover.get('mode') == 'designed' else ''),
-        'text_glyphs_missing': text_glyphs_missing(manuscript, fonts, head_font),
+        'text_glyphs_missing': text_glyphs_missing(manuscript, fonts, head_font, meta),
         'cover_fonts_missing': cover_fonts_missing(cover['template'])
                                if cover and cover.get('mode') == 'designed' else [],
         'cover_art_missing': cover_art_missing(cover['template'])
@@ -9009,6 +9020,8 @@ def _build_pdf(manuscript, preset, out_path, meta, press=False, screen=False):
         'pages_incomplete': pages_incomplete(manuscript, meta, preset.get('trim')),
         'pages_bleed_wanted': [] if (bleed_on or screen) else
                               pages_to_edge(manuscript, meta, preset),
+        'pages_bleed_short': pages_short_of_bleed(manuscript, meta, preset)
+                             if (bleed_on and not screen) else [],
         # a picture book (#75b-2): its own page-count check, and the spreads
         # whose pictures cross the fold (what a paperback's binding swallows)
         'picture_book':   bool(meta.get('picture_book')),
@@ -9067,6 +9080,49 @@ def pages_incomplete(ms, meta, trim=None):
             if off:
                 out.append((name, 'Text runs off the page, where it is cut - make it '
                                   'smaller or shorter in the page designer', off))
+        # letters a text box's font has no glyph for print blank, and the
+        # book's own glyph scan never reads a design (bug hunt 51.3)
+        try:
+            chars = wrap_design.glyphs_missing(d)
+        except Exception:
+            chars = ''
+        if chars:
+            out.append((name, 'Letters its fonts lack, which print blank - pick a font '
+                              'that has them in the page designer', list(chars)))
+    return out
+
+
+def pages_short_of_bleed(ms, meta, preset):
+    """[(design name, [element names])] for the designed pages of a book built
+    with bleed whose pictures or shapes reach the trim but stop there: the
+    page has its bleed, the art doesn't, and a cut that wanders shows a white
+    sliver (bug hunt 51.2). Only the sides a page bleeds on count: its outer
+    one (either, for a page that can fall on both), the top and the bottom."""
+    import wrap_design
+    tw, th = preset['trim']['w'], preset['trim']['h']
+    out, seen = [], set()
+    for ch in ms.get('chapters', []):
+        for block in ch.get('blocks', []):
+            if not (block[0] == 'doc_block' and len(block) >= 3
+                    and block[2].get('_type') == 'page'):
+                continue
+            name = (block[2].get('src') or '').strip()
+            d = wrap_design.find_page(meta.get('page_designs') or [], name)
+            if d is None:
+                continue
+            side = page_side(block[2])
+            sides = ('lrtb' if wrap_design.is_spread(d) or side == 'any'
+                     else 'rtb' if side == 'right' else 'ltb')
+            if (name, sides) in seen:
+                continue
+            seen.add((name, sides))
+            try:
+                short = wrap_design.short_of_bleed(
+                    d, wrap_design.design_geometry(d, tw, th), sides)
+            except Exception:
+                short = []
+            if short:
+                out.append((name, short))
     return out
 
 

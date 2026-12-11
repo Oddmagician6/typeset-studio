@@ -833,12 +833,14 @@ def chapter_headings(chapter):
     return out
 
 
-def _untitled_unnumbered(ch, number):
+def _untitled_unnumbered(ch, number, show_num=True):
     """Whether a chapter has neither a title nor a number: a part's own pages
     before its first chapter (47.2). The PDF's contents leave it out - the
     part's line stands for it - and the ebook's listed it as "Section N"
-    (bug hunt 49.12)."""
-    return not ch.get('title') and number is None
+    (bug hunt 49.12). A number the book hides counts as none: the contents
+    listed such a chapter as "Section N" and the PDF's as "Chapter N"
+    (bug hunt 52.11)."""
+    return not ch.get('title') and (number is None or not show_num)
 
 
 def _toc_page_xhtml(chapters, preset):
@@ -865,7 +867,7 @@ def _toc_page_xhtml(chapters, preset):
         label = ch.get('title') or (_num_label(num_fmt, _nums[idx - 1])
                                    if show_num and _nums[idx - 1] else f'Section {idx}')
         indent = ' class="toc-indent"' if ch_part_num is not None else ''
-        if not _untitled_unnumbered(ch, _nums[idx - 1]):
+        if not _untitled_unnumbered(ch, _nums[idx - 1], show_num):
             body += (f'    <li{indent}><a href="chapter{idx:03d}.xhtml">'
                      f'{_text_to_html(label)}</a></li>\n')
         for hid, level, text in chapter_headings(ch):
@@ -2015,7 +2017,7 @@ def _nav_xhtml(chapters, has_cover, has_front, preset, meta=None, has_notes=Fals
                 # a heading with no words (`## {#signal}`) has no label to show:
                 # an empty one is invalid in the navigation document
                 for hid, level, text in chapter_headings(ch) if level <= depth and text]
-        if _untitled_unnumbered(ch, _nums[idx - 1]):
+        if _untitled_unnumbered(ch, _nums[idx - 1], show_num):
             toc.extend((href, text) for href, text, _lv in kids)
             continue
         toc.append((f'chapter{idx:03d}.xhtml', label, kids))
